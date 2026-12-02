@@ -179,16 +179,17 @@ List in ONE message what will happen, then wait for explicit confirmation. Nothi
 1. Copy the new `templates/scripts/specctl.mjs` → `scripts/specctl.mjs`.
 2. Remove the old PT-named pipeline folders from `.claude/skills/` (`cria-prd`, `cria-techspec`, `criar-tasks`, `executar-task`, `task-review`, `executar-review`, `executar-qa`, `executar-bugfix`) and `.claude/agents/task-reviewer.md`; copy `templates/skills/sdd-*` and `templates/agents/sdd-task-reviewer.md`. Show local changes in the old folders before deleting. **Warn** when `~/.claude/skills/` holds global copies with the same names as the vendored skills (old or new): the user should check with `/skills` which copy loads, and remove or update stale global copies themselves — this skill never touches them.
 3. Replace `.claude/commands/spec.md` with `templates/commands/spec.md` (routes `close | status | pause | resume | import`; PT words stay as aliases). Diff first if the user customized it.
-4. In `.claude/settings.json`, rewrite every specctl hook command to `node "$CLAUDE_PROJECT_DIR/scripts/specctl.mjs" <sub>`, add `clear` to the SessionStart matcher (`startup|resume|clear`), and add any specctl entry from `templates/hooks-settings.json` that is missing. Never touch hooks that do not mention `specctl.mjs`.
-5. Ask about language:
+4. Replace `.github/workflows/docs-gate.yml` with `templates/ci/docs-gate.yml`. The 4.2 workflow drops the `regen-index` job that pushed regenerated indexes to `main`: stale or missing indexes now fail the PR ("Index check"), so they are committed in the PR itself. Diff first if the user customized it (e.g. a protected branch other than `main`, which must be carried into the main-gate `if:`). No workflow → offer to install it.
+5. In `.claude/settings.json`, rewrite every specctl hook command to `node "$CLAUDE_PROJECT_DIR/scripts/specctl.mjs" <sub>`, add `clear` to the SessionStart matcher (`startup|resume|clear`), and add any specctl entry from `templates/hooks-settings.json` that is missing. Never touch hooks that do not mention `specctl.mjs`.
+6. Ask about language:
    - **Keep `pt`** (default for existing projects): leave `lang` as it is; the existing PT `docs/RULES.md` and `docs/rules/` stay.
    - **Switch to `en`**: set `"lang": "en"` and copy the EN `templates/RULES.md` → `docs/RULES.md` and `templates/rules/*.md` → `docs/rules/` (diff first if customized). Existing PT documents stay valid — the CLI reads both; new content is written in English.
-6. Set `template_revision` to `4.2.0` in `docs/.spec-system.json`.
-7. Run `node scripts/specctl.mjs entrypoints` (the project block is preserved), then `index`, then `lint`.
+7. Set `template_revision` to `4.2.0` in `docs/.spec-system.json`.
+8. Run `node scripts/specctl.mjs entrypoints` (the project block is preserved), then `index`, then `lint`.
 
 ### V.2 — Apply (after confirmation)
 
-Apply V.1 in order. Parse-validate JSON before every write. Finish with the Standard report (mode `upgrade-4.2`), listing removed folders, the hook entries rewritten, the chosen `lang`, any global-copy warnings and the `lint` result.
+Apply V.1 in order. Parse-validate JSON before every write. Finish with the Standard report (mode `upgrade-4.2`), listing removed folders, the hook entries rewritten, whether `docs-gate.yml` was replaced, the chosen `lang`, any global-copy warnings and the `lint` result.
 
 ---
 

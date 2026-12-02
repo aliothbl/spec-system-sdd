@@ -27,7 +27,7 @@ The document format does not change. The easy path: update the kit clone, replac
 
 To do it by hand, start at the project root with the kit cloned next to it (`../spec-system-sdd`, updated with `git -C ../spec-system-sdd pull`).
 
-1. Copy the new CLI, `/spec` command, pipeline skills and agent, and remove the old Portuguese-named skill folders. If you customized `spec.md`, compare before replacing.
+1. Copy the new CLI, `/spec` command, pipeline skills, agent and CI workflow, and remove the old Portuguese-named skill folders. If you customized `spec.md` or `docs-gate.yml`, compare before replacing. The 4.2 `docs-gate.yml` no longer pushes regenerated indexes to `main`: stale indexes fail the PR, so commit them in the PR.
 
    ```bash
    kit=../spec-system-sdd/spec-system-init/templates
@@ -36,10 +36,11 @@ To do it by hand, start at the project root with the kit cloned next to it (`../
      rm -rf ".claude/skills/$s"
    done
    rm -f .claude/agents/task-reviewer.md
-   mkdir -p .claude/skills .claude/agents .claude/commands
+   mkdir -p .claude/skills .claude/agents .claude/commands .github/workflows
    cp -R "$kit"/skills/sdd-* .claude/skills/
    cp "$kit/agents/sdd-task-reviewer.md" .claude/agents/
    cp "$kit/commands/spec.md" .claude/commands/spec.md
+   cp "$kit/ci/docs-gate.yml" .github/workflows/docs-gate.yml
    rm -rf .claude/skills/spec-system-init && cp -R ../spec-system-sdd/spec-system-init .claude/skills/spec-system-init
    ```
 
@@ -49,10 +50,11 @@ To do it by hand, start at the project root with the kit cloned next to it (`../
    'cria-prd','cria-techspec','criar-tasks','executar-task','task-review','executar-review','executar-qa','executar-bugfix' |
      ForEach-Object { Remove-Item -LiteralPath ".claude/skills/$_" -Recurse -Force -ErrorAction SilentlyContinue }
    Remove-Item -LiteralPath .claude/agents/task-reviewer.md -Force -ErrorAction SilentlyContinue
-   New-Item -ItemType Directory -Force -Path .claude/skills, .claude/agents, .claude/commands | Out-Null
+   New-Item -ItemType Directory -Force -Path .claude/skills, .claude/agents, .claude/commands, .github/workflows | Out-Null
    Get-ChildItem -Path "$kit/skills" -Directory -Filter 'sdd-*' | Copy-Item -Destination .claude/skills -Recurse -Force
    Copy-Item -LiteralPath "$kit/agents/sdd-task-reviewer.md" -Destination .claude/agents/ -Force
    Copy-Item -LiteralPath "$kit/commands/spec.md" -Destination .claude/commands/spec.md -Force
+   Copy-Item -LiteralPath "$kit/ci/docs-gate.yml" -Destination .github/workflows/docs-gate.yml -Force
    Remove-Item -LiteralPath .claude/skills/spec-system-init -Recurse -Force -ErrorAction SilentlyContinue
    Copy-Item -LiteralPath ../spec-system-sdd/spec-system-init -Destination .claude/skills/spec-system-init -Recurse
    ```
