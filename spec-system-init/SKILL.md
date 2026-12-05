@@ -20,7 +20,7 @@ Initializes, upgrades (v3 → v4, 4.1.x → 4.2.0) or bootstraps (brownfield) th
 | `CLAUDE.md`/`AGENTS.md`/`.claude/settings.json` already exist | **INIT** with **MERGE** sub-mode (never overwrite blindly) |
 | `docs/RULES.md` exists AND `docs/.spec-system.json` does NOT | **UPGRADE v3 → v4** |
 | `docs/.spec-system.json` with `template_revision` < `4.2.0` | **UPGRADE 4.1.x → 4.2.0** |
-| `docs/.spec-system.json` with `template_revision` ≥ `4.2.0` | Already current → report; offer repair (`entrypoints`, `lint`, hook re-merge) |
+| `docs/.spec-system.json` with `template_revision` ≥ `4.2.0` | Already current → report; offer repair (`entrypoints`, `lint`, hook re-merge; with `lang: pt`, the skill-name rewrite of V.1 step 7 when `docs/rules/` still names the old skills) |
 | Substantial code without documented features (after init/upgrade) | Offer **BROWNFIELD** |
 
 In EVERY mode, also run **Environment detection** (own section below).
@@ -184,12 +184,27 @@ List in ONE message what will happen, then wait for explicit confirmation. Nothi
 6. Ask about language:
    - **Keep `pt`** (default for existing projects): leave `lang` as it is; the existing PT `docs/RULES.md` and `docs/rules/` stay.
    - **Switch to `en`**: set `"lang": "en"` and copy the EN `templates/RULES.md` → `docs/RULES.md` and `templates/rules/*.md` → `docs/rules/` (diff first if customized). Existing PT documents stay valid — the CLI reads both; new content is written in English.
-7. Set `template_revision` to `4.2.0` in `docs/.spec-system.json`.
-8. Run `node scripts/specctl.mjs entrypoints` (the project block is preserved), then `index`, then `lint`.
+7. **Only when `pt` is kept:** the 4.1 PT `docs/RULES.md` and `docs/rules/*.md` still name the old skills. Rewrite those names in these files only — never in SPEC documents (`docs/active|future|archive|discard/`), whose journals are history. First the literal `executar-qa/review/bugfix` → `` `sdd-run-qa` / `sdd-review-feature` / `sdd-fix-bugs` ``; then each whole token (a leading `/` is kept; a token already preceded by `sdd-` is skipped), longest first:
+
+   | Old | New |
+   |---|---|
+   | `task-reviewer` | `sdd-task-reviewer` |
+   | `executar-bugfix` | `sdd-fix-bugs` |
+   | `executar-review` | `sdd-review-feature` |
+   | `cria-techspec` | `sdd-create-techspec` |
+   | `executar-task` | `sdd-run-task` |
+   | `criar-tasks` | `sdd-create-tasks` |
+   | `executar-qa` | `sdd-run-qa` |
+   | `task-review` | `sdd-review-task` |
+   | `cria-prd` | `sdd-create-prd` |
+
+   Show the diff in the plan. Afterwards, `grep` the same files for the old names: zero hits expected.
+8. Set `template_revision` to `4.2.0` in `docs/.spec-system.json`.
+9. Run `node scripts/specctl.mjs entrypoints` (the project block is preserved), then `index`, then `lint`.
 
 ### V.2 — Apply (after confirmation)
 
-Apply V.1 in order. Parse-validate JSON before every write. Finish with the Standard report (mode `upgrade-4.2`), listing removed folders, the hook entries rewritten, whether `docs-gate.yml` was replaced, the chosen `lang`, any global-copy warnings and the `lint` result.
+Apply V.1 in order. Parse-validate JSON before every write. Finish with the Standard report (mode `upgrade-4.2`), listing removed folders, the hook entries rewritten, whether `docs-gate.yml` was replaced, the chosen `lang`, the files where skill names were rewritten, any global-copy warnings and the `lint` result.
 
 ---
 
