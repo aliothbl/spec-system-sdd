@@ -61,7 +61,13 @@ To do it by hand, start at the project root with the kit cloned next to it (`../
 
    If `~/.claude/skills/` (`%USERPROFILE%\.claude\skills\` on Windows) holds global copies with the same names, check with `/skills` which copy Claude loads, and update or remove the stale ones.
 2. In `.claude/settings.json`, change every specctl hook command to the form `node "$CLAUDE_PROJECT_DIR/scripts/specctl.mjs" <sub>` and add `clear` to the `SessionStart` matcher (`startup|resume|clear`). Compare with `spec-system-init/templates/hooks-settings.json` and add any missing specctl entry. Leave other hooks alone.
-3. Choose the language. To keep Portuguese, do nothing: the existing PT rules stay. To switch to English, copy the English rules and set `"lang": "en"` in `docs/.spec-system.json` in the next step. Existing PT documents stay valid, because the CLI reads both.
+3. Choose the language. To keep Portuguese, keep the existing PT rules, but rewrite the old skill names they still cite (`/cria-prd`, `executar-task`…) to the `sdd-*` names. This command does it in `docs/RULES.md` and `docs/rules/*.md` only; SPEC journals are history and stay as they are. It works in bash and PowerShell, prints each file it rewrites, and running it again changes nothing.
+
+   ```sh
+   node -e "const fs=require('fs'),q=String.fromCharCode(96),w='[^A-Za-z0-9_-]',M=[['task-reviewer','sdd-task-reviewer'],['executar-bugfix','sdd-fix-bugs'],['executar-review','sdd-review-feature'],['cria-techspec','sdd-create-techspec'],['executar-task','sdd-run-task'],['criar-tasks','sdd-create-tasks'],['executar-qa','sdd-run-qa'],['task-review','sdd-review-task'],['cria-prd','sdd-create-prd']];for(const f of ['docs/RULES.md',...fs.readdirSync('docs/rules').filter(n=>n.endsWith('.md')).map(n=>'docs/rules/'+n)]){const o=fs.readFileSync(f,'utf8');let s=o.split('executar-qa/review/bugfix').join(['sdd-run-qa','sdd-review-feature','sdd-fix-bugs'].map(x=>q+x+q).join(' / '))+' ';for(const[a,b]of M)s=s.replace(new RegExp('(^|'+w+')'+a+'(?='+w+')','gm'),(m,p)=>p+b);s=s.slice(0,-1);if(s!==o){fs.writeFileSync(f,s);console.log('rewrote '+f)}}"
+   ```
+
+   To switch to English, copy the English rules and set `"lang": "en"` in `docs/.spec-system.json` in the next step. Existing PT documents stay valid, because the CLI reads both.
 
    ```bash
    cp "$kit/RULES.md" docs/RULES.md && cp "$kit"/rules/*.md docs/rules/
