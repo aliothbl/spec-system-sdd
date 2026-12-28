@@ -2432,6 +2432,7 @@ commands.open = async (rest, flags) => {
   if (!words.length) fail(`uso: ${TOOL} open "<título curto>" --size P|M|G --areas a,b\n${Object.entries(SIZES).map(([size, text]) => `  ${size}: ${text}`).join('\n')}`);
   const slug = words.length === 1 && exists(`docs/future/${words[0]}.md`) ? words[0] : slugify(words.join(' '), 8);
   const size = String(flags.size ?? 'M').toUpperCase();
+  const program = programName(flags);
   if (!SIZES[size]) fail(`porte inválido: ${flags.size}. Use P, M ou G`);
 
   const stub = `docs/future/${slug}.md`;
@@ -2471,7 +2472,8 @@ commands.open = async (rest, flags) => {
     `# ${id}: ${title}`,
     '',
     `**Porte:** ${size} | **Áreas:** ${chosen.join(', ')} | **Branch:** ${branch} | **Base:** ${base}`,
-    ...(stored.match(FUTURE_FIELDS) ?? []).map((line) => line.trim()).filter((line) => line !== `Id na versão antiga: ${id}`),
+    ...(program ? [`**Programa:** ${program}`] : []),
+    ...(stored.match(FUTURE_FIELDS) ?? []).map((line) => line.trim()).filter((line) => !program || !programOf(line)).filter((line) => line !== `Id na versão antiga: ${id}`),
     '',
     '## Pedido',
     '',
@@ -2487,6 +2489,7 @@ commands.open = async (rest, flags) => {
   // Em texto: treze dígitos seguidos parecem número de cartão para quem procura segredo no projeto.
   writeJson(`${dir}/.estado/abertura.json`, { em: now(), hora: new Date().toISOString(), desde: new Date(Math.min(since, Date.now())).toISOString(), base: headCommit() || EMPTY_TREE, sujos: before, ...(id === former ? { id_antigo: id } : {}), ...(stored ? { guardada: slug } : {}) });
   if (stored) fs.rmSync(at(stub));
+  refreshPrograms();
 
   const others = specsInOtherBranches().filter((spec) => spec.keys.some(({ key }) => chosen.includes(splitKey(key)[0])) || spec.areas?.some((area) => chosen.includes(area)));
   const dirty = Object.keys(before);
@@ -3126,6 +3129,7 @@ commands.close = async (rest, flags) => {
   const archive = `docs/archive/${spec.id}`;
   const writes = new Map([[`${archive}/main.md`, joinSections(sections)], ...[...plan.texts].map(([name, text]) => [areaFile(name), text]), ['docs/INDEX.md', plan.index]]);
   for (const [file, content] of attachments(spec, archive)) writes.set(file, content);
+  for (const { file, text } of stalePrograms({ [spec.id]: 'archive' })) writes.set(file, text);
   // O que a própria SPEC mudou vai no commit dela: não é rascunho.
   const links = movedLinks({ move: { from: spec.dir, to: archive }, writes, busy: draftDocs([...changed, ...spec.areas.map(areaFile)]) });
   for (const [file, text] of links.changed) writes.set(file, text);
@@ -3134,7 +3138,7 @@ commands.close = async (rest, flags) => {
   const automatic = config.commit === 'automatico' && !flags['no-commit'];
   const message = commitMessage(spec.state('mensagem') ?? spec.title, spec.id);
   const claim = claimFile(spec.id);
-  const commit = transaction(writes, [spec.dir, claim], () => (automatic ? commitPaths([...changed, ...writes.keys(), ...spec.areas.map(areaFile), spec.dir, 'docs/future', claim], message) : null));
+  const commit = transaction(writes, [spec.dir, claim], () => (automatic ? commitPaths([...changed, ...writes.keys(), ...spec.areas.map(areaFile), spec.dir, 'docs/future', 'docs/programs', claim], message) : null));
 
   const leftovers = commit ? unique([...gitList(['diff', '--name-only', '--no-renames', '--relative', 'HEAD']), ...untracked()]) : [];
   say(
@@ -3173,13 +3177,15 @@ commands.postpone = async (rest, flags) => {
   if (flags.drop) return say(`saiu do contrato: ${item.key}. Nada foi guardado para depois`);
   const slug = slugify(item.key.replace(/\//g, ' '), 8);
   const file = `docs/future/${slug}.md`;
-  write(file, keepFormer(`${contractText(item)}\n\nAdiado na ${spec.id}, em ${now()}. Usuário: "${quote.citacao}"\n`, read(file)));
+  const program = programOf(headOf(read(`${spec.dir}/main.md`)));
+  write(file, keepFormer(`${program ? `**Programa:** ${program}\n\n` : ''}${contractText(item)}\n\nAdiado na ${spec.id}, em ${now()}. Usuário: "${quote.citacao}"\n`, read(file)));
+  refreshPrograms();
   say(`adiado: ${item.key} → docs/future/${slug}.md${quote.conferida ? '' : '\na citação não pôde ser conferida (hook de pedidos inativo): mostre ao usuário no fechamento'}`);
   return 0;
 };
 
 /** Campos de uma demanda guardada, que ao abrir vão para o cabeçalho da SPEC; o resto do arquivo é o pedido. */
-const FUTURE_FIELDS = /^(?:\*\*(?:Ordem|Depende de):\*\*|Id na versão antiga:).*\n?/gm;
+const FUTURE_FIELDS = /^(?:\*\*(?:Programa|Ordem|Depende de):\*\*|Id na versão antiga:).*\n?/gm;
 
 /** O id que a demanda tinha antes da v5: é por ele que commits, provas e outras SPECs a citam. SPEC aberta por um kit mais velho o tem no pedido, depois de "> ". */
 const FORMER = /^(?:> )?(Id na versão antiga: (SPEC-\d{8}-\d{4}[\w-]*).*)$/m;
@@ -3199,14 +3205,16 @@ export function bornFrom(id, slug) {
 commands.save = async (rest, flags) => {
   const slug = slugify(rest.filter((word) => word !== '-').join(' '), 8);
   const input = hideSecrets(await readInput(rest.includes('-')));
-  if (!rest.length || !input) fail(`uso: ${TOOL} save <slug> [--depends outro-slug] [--order 1] - <<'FIM' ... FIM`);
+  if (!rest.length || !input) fail(`uso: ${TOOL} save <slug> [--program nome] [--depends outro-slug] [--order 1] - <<'FIM' ... FIM`);
   const depends = splitList(flags.depends);
-  const fields = [...(flags.order ? [`**Ordem:** ${flags.order}`] : []), ...(depends.length ? [`**Depende de:** ${depends.join(', ')}`] : [])];
   const file = `docs/future/${slug}.md`;
+  const program = programName(flags) ?? programOf(read(file));
+  const fields = [...(program ? [`**Programa:** ${program}`] : []), ...(flags.order ? [`**Ordem:** ${flags.order}`] : []), ...(depends.length ? [`**Depende de:** ${depends.join(', ')}`] : [])];
   const open = specDirs('active').filter((id) => bornFrom(id, slug)).map((id) => loadSpec('active', id));
   const former = open.map((spec) => (spec.state('abertura')?.id_antigo ? `Id na versão antiga: ${spec.id}` : read(`${spec.dir}/main.md`)));
   write(file, keepFormer(`${fields.length ? `${fields.join('\n')}\n\n` : ''}${input}\n`, read(file), ...former));
-  say(`guardado: docs/future/${slug}.md. Para começar: ${TOOL} open ${slug}`);
+  refreshPrograms();
+  say(`guardado: docs/future/${slug}.md${program ? `, no programa ${program} (${programFile(program)})` : ''}. Para começar: ${TOOL} open ${slug}`);
   return 0;
 };
 
@@ -3253,6 +3261,82 @@ function lostDependencies() {
   });
 }
 
+// ───────────────────────────────────────────── programas: várias SPECs com um objetivo só
+
+/*
+ * Um arquivo curto por programa, docs/programs/<nome>.md, para saber o que falta sem abrir nenhuma SPEC.
+ * Quem manda é a linha "**Programa:** nome" de cada demanda e de cada SPEC: a lista entre as marcas é refeita dela, e o texto fora das marcas é do projeto.
+ * Quando uma SPEC fecha, só a primeira linha do item dela muda; posição, dependências e resumo ficam. Assim, duas que fecham em paralelo não brigam no merge.
+ */
+const PROGRAM_START = '<!-- sdd:programa: lista refeita pelo specctl; escreva fora das marcas -->';
+const PROGRAM_END = '<!-- /sdd:programa -->';
+const PROGRAM_BLOCK = /<!-- sdd:programa\b[\s\S]*<!-- \/sdd:programa -->/;
+const OLDER = 'Fechadas na versão antiga';
+const programFile = (name) => `docs/programs/${name}.md`;
+const headOf = (text) => text.split(/^## /m, 1)[0];
+const programOf = (text) => /^\*\*Programa:\*\*[ \t]*([a-z0-9][\w-]*)/m.exec(text)?.[1] ?? null;
+const ownName = (id) => id.slice(shortId(id).length + 1) || id;
+function programName(flags) {
+  if (flags.program === undefined) return null;
+  if (typeof flags.program !== 'string' || !/[a-z0-9]/i.test(flags.program)) fail('diga o nome do programa: --program cobranca');
+  return /^[a-z0-9][\w-]*$/.test(flags.program) ? flags.program : slugify(flags.program, 8);
+}
+
+/** Todos os programas, com o texto que o arquivo de cada um deveria ter. `moved` diz para onde vai a SPEC que está fechando. */
+function programs(moved = {}) {
+  const waiting = futureNames().map((name) => {
+    const text = read(`docs/future/${name}.md`);
+    return { name, phase: 'future', head: (text.match(FUTURE_FIELDS) ?? []).join(''), summary: oneLine(text.replace(FUTURE_FIELDS, '').replace(/^#+\s*/gm, ''), 110) };
+  });
+  const specs = (phase) => specDirs(phase).map((id) => {
+    const head = headOf(read(`docs/${phase}/${id}/main.md`));
+    return { id, name: ownName(id), phase: moved[id] ?? phase, head, summary: oneLine(/^# [^:\n]*:\s*(.+)$/m.exec(head)?.[1] ?? '', 110) };
+  });
+  const open = [...waiting, ...specs('active')];
+  const files = exists('docs/programs') ? fs.readdirSync(at('docs/programs')).filter((file) => file.endsWith('.md') && PROGRAM_BLOCK.test(read(`docs/programs/${file}`))).map((file) => file.slice(0, -3)) : [];
+  const names = unique([...files, ...open.map(({ head }) => programOf(head)).filter(Boolean)]).sort();
+  if (!names.length) return [];
+  // Só com programa no projeto vale a pena ler o cabeçalho de tudo o que já fechou.
+  const items = [...open, ...specs('archive'), ...specs('discard')].map((item) => ({
+    ...item, key: slugify(item.name, 8), program: programOf(item.head), order: Number(/^\*\*Ordem:\*\*\s*(\d+)/m.exec(item.head)?.[1] ?? Infinity),
+    depends: dependencies(item.head).map((ref) => (SPEC_ID.test(ref) ? ownName(ref) : ref)), old: ['archive', 'discard'].includes(item.phase) && !/\*\*Áreas:\*\*/.test(item.head),
+  }));
+  return names.map((name) => {
+    const file = programFile(name);
+    const before = read(file);
+    const block = PROGRAM_BLOCK.exec(before)?.[0] ?? '';
+    const told = new Map([...block.matchAll(/^- \[.\] ([\w-]+).*\n {2}(\S.*)$/gm)].map(([, item, summary]) => [slugify(item, 8), summary]));
+    const mine = items.filter((item) => item.program === name);
+    const older = unique([...mine.filter(({ old, phase }) => old && phase === 'archive').map((item) => item.name), ...splitList(new RegExp(`^${OLDER} \\(\\d+\\): (.+)$`, 'm').exec(block)?.[1])]).sort();
+    // A mesma demanda guardada de novo depois de fechada volta a estar por fazer.
+    const left = mine.filter((item, index) => !item.old && mine.findIndex(({ key }) => key === item.key) === index).sort((a, b) => a.order - b.order || a.key.localeCompare(b.key));
+    const list = [];
+    while (left.length) {
+      const next = left.findIndex(({ depends }) => !depends.some((ref) => left.some(({ key }) => key === slugify(ref, 8))));
+      list.push(...left.splice(Math.max(next, 0), 1));
+    }
+    const rows = list.flatMap((item) => [
+      `- [${{ archive: 'x', discard: '-' }[item.phase] ?? ' '}] ${item.name}${item.depends.length ? ` · depois de ${item.depends.join(', ')}` : ''}${item.phase === 'archive' ? ` · ${shortId(item.id)}` : item.phase === 'discard' ? ` · descartada, ${shortId(item.id)}` : ''}`,
+      `  ${(item.phase === 'future' ? item.summary : told.get(item.key) ?? item.summary) || '(sem resumo)'}`,
+    ]);
+    const fresh = [PROGRAM_START, '', ...(rows.length ? [...rows, ''] : []), ...(older.length ? [`${OLDER} (${older.length}): ${older.join(', ')}`, ''] : []), PROGRAM_END].join('\n');
+    const text = block ? before.replace(PROGRAM_BLOCK, () => fresh) : `${before.trim() || `# Programa: ${name}`}\n\n${fresh}\n`;
+    return { name, file, text, stale: text !== before, list, closed: list.filter(({ phase }) => phase === 'archive').length + older.length, total: list.filter(({ phase }) => phase !== 'discard').length + older.length };
+  });
+}
+const stalePrograms = (moved) => programs(moved).filter(({ stale }) => stale);
+const refreshPrograms = () => stalePrograms().forEach(({ file, text }) => write(file, text));
+
+/** Uma linha por programa que ainda tem o que fazer. */
+function programLines(future) {
+  return programs().filter(({ closed, total }) => closed < total).map(({ name, file, list, closed, total }) => {
+    const pending = list.filter(({ phase }) => phase === 'future' || phase === 'active');
+    const free = future.filter((item) => !item.depends.length && pending.some((other) => other.phase === 'future' && other.name === item.name)).map((item) => item.name);
+    const going = pending.filter((item) => item.phase === 'active' || !future.some((other) => other.name === item.name)).map((item) => item.name);
+    return `${name}: ${closed} de ${total} ${total === 1 ? 'fechada' : 'fechadas'}${going.length ? ` · em desenvolvimento: ${going.join(', ')}` : ''}${free.length ? ` · livre: ${free.slice(0, 5).join(', ')}${free.length > 5 ? ` e mais ${free.length - 5}` : ''}` : ''} · ${file}`;
+  });
+}
+
 commands.discard = async (rest, flags) => {
   const spec = activeSpec(flags);
   if (typeof flags.reason !== 'string') fail(`diga por quê: ${TOOL} discard --reason "<razão>". O código fica como está; só a SPEC sai de active.`);
@@ -3267,6 +3351,7 @@ commands.discard = async (rest, flags) => {
   const sections = [...spec.sections.filter(({ title, lines }) => title === null || lines.join('').trim()), { title: 'Descarte', lines: [`${now()}: ${flags.reason}`] }];
   const discard = `docs/discard/${spec.id}`;
   const writes = new Map([[`${discard}/main.md`, joinSections(sections)], ...attachments(spec, discard), ...[...editors].map(([area, editor]) => [areaFile(area), editor.text()])]);
+  for (const { file, text } of stalePrograms({ [spec.id]: 'discard' })) writes.set(file, text);
   const links = movedLinks({ move: { from: spec.dir, to: discard }, writes, busy: draftDocs() });
   for (const [file, text] of links.changed) writes.set(file, text);
   transaction(writes, [spec.dir, claimFile(spec.id)]);
@@ -3320,6 +3405,8 @@ commands.status = async (rest, flags) => {
   const others = specsInOtherBranches();
   if (others.length) lines.push('', 'em outras branches:', ...others.map((spec) => `- ${spec.title} (${spec.branch}): ${spec.id}`));
   const future = futureList();
+  const plans = programLines(future);
+  if (plans.length) lines.push('', 'programas:', ...plans.map((line) => `- ${line}`));
   if (future.length) lines.push('', 'guardadas em docs/future:', ...future.map((item) => `- ${item.name}${item.depends.length ? ` (espera ${item.depends.join(', ')})` : ''}: ${item.summary}`));
   say(lines);
   return 0;
@@ -3332,7 +3419,7 @@ commands.pause = async (rest, flags) => {
   if (onProtected()) fail(`você está em ${currentBranch()}; pause na branch da SPEC (${spec.branch})`);
   spec.save('pausa', { em: now(), nota: note });
   writeJournal(spec, [{ kind: 'pausa', text: note }]);
-  const commit = manifest().commit === 'automatico' && !flags['no-commit'] ? commitPaths([...changedFiles(spec), spec.dir, 'docs/future'], commitMessage(`wip: ${spec.title}\n\n${note}`, spec.id)) : null;
+  const commit = manifest().commit === 'automatico' && !flags['no-commit'] ? commitPaths([...changedFiles(spec), spec.dir, 'docs/future', 'docs/programs'], commitMessage(`wip: ${spec.title}\n\n${note}`, spec.id)) : null;
   say(`pausada${commit ? `, com o trabalho salvo no commit ${commit}` : ''}. Para voltar: git switch ${spec.branch} e ${TOOL} status`);
   return 0;
 };
@@ -3436,7 +3523,10 @@ commands.links = async ([id = '']) => {
   if (!phase) fail(`uso: ${TOOL} links <SPEC que já está em docs/archive ou docs/discard>`);
   const { changed, left } = movedLinks({ move: { from: `docs/active/${id}`, to: `docs/${phase}/${id}` }, only: true });
   for (const [file, text] of changed) write(file, text);
-  say(`links para ${id} acertados em ${plural(changed.size, 'documento', 'documentos')}`, ...leftLinks(left));
+  // Criar a lista é do save e do open; aqui só se refaz a que existe, mesmo com a SPEC ainda em active.
+  const lists = stalePrograms({ [id]: phase }).filter(({ file }) => PROGRAM_BLOCK.test(read(file)));
+  for (const { file, text } of lists) write(file, text);
+  say(`links para ${id} acertados em ${plural(changed.size, 'documento', 'documentos')}`, ...lists.map(({ file }) => `lista refeita: ${file}`), ...leftLinks(left));
   return 0;
 };
 
@@ -3462,6 +3552,11 @@ commands.lint = async (rest, flags) => {
   if (read('docs/INDEX.md').trim() !== index.trim()) {
     if (flags.fix) write('docs/INDEX.md', index);
     else strict.push(`docs/INDEX.md está desatualizado: ${TOOL} lint --fix`);
+  }
+  // --no-links é para cópia parcial do projeto: sem todas as demandas, nem link nem programa se confere.
+  for (const { file, text } of flags['no-links'] ? [] : stalePrograms()) {
+    if (flags.fix) write(file, text);
+    else strict.push(`${file} está desatualizado: ${TOOL} lint --fix`);
   }
   const over = claims().filter((claim) => claim.over);
   if (over.length && flags.fix) for (const { id } of over) fs.rmSync(at(claimFile(id)));
@@ -3548,6 +3643,7 @@ commands.brief = async () => {
   const others = specsInOtherBranches();
   if (others.length) lines.push(`em outras branches: ${others.slice(0, 8).map((spec) => `${spec.title} (${spec.branch})`).join('; ')}${others.length > 8 ? ` e mais ${others.length - 8}` : ''}`);
   const future = futureList();
+  lines.push(...programLines(future).slice(0, 5).map((line) => `programa ${line}`));
   if (future.length) lines.push(`guardadas em docs/future: ${future.slice(0, 12).map((item) => item.name).join(', ')}${future.length > 12 ? ` e mais ${future.length - 12}` : ''}`);
   lines.push(`Áreas (regras em docs/features/<área>.md; ${TOOL} context <área> mostra as de uma):`);
   const map = (max) => [...areas.values()].map((area) => `- ${area.name}${area.rules.size ? ` (${plural(area.rules.size, 'regra', 'regras')})` : ''}: ${oneLine(area.summary, max)}`);
@@ -3597,13 +3693,14 @@ commands.guarda = async () => {
 /** Formato e conferências de cada comando: o que alguém iria procurar no código. */
 const HELP = {
   open: () => [
-    `${TOOL} open "<título curto>" --size P|M|G --areas a,b [--request arquivo] [- <<'FIM']`,
+    `${TOOL} open "<título curto>" --size P|M|G --areas a,b [--request arquivo] [--program nome] [- <<'FIM']`,
     ...Object.entries(SIZES).map(([size, text]) => `  ${size}: ${text}`),
     'Cria a branch spec/<título> (se você está num ramo protegido) e docs/active/<SPEC>/main.md, e mostra as regras das áreas.',
     '- áreas: as do mapa (brief); "+nome" cria uma nova.',
     '- pedido: entra sozinho, com as palavras do usuário. Se o hook que o guarda não roda aqui, mande o texto na entrada ou com --request.',
     '- contrato: se você já sabe as linhas, mande na mesma entrada (formato em "help contract"), e ele já sai lacrado.',
     '- título igual a um nome de docs/future abre a demanda guardada.',
+    '- --program: a SPEC é a primeira de várias com um objetivo só (veja "help save"). Demanda guardada já leva o programa dela.',
     '- o que já estava alterado na pasta fica fora da SPEC; para incluir: open --include-changes',
   ],
   contract: () => [
@@ -3659,17 +3756,17 @@ const HELP = {
     'Grava áreas, índice e docs/archive, e faz um commit só com o código da SPEC e os docs. --message é o commit inteiro, com rodapé de coautoria se você usa; a linha "Spec: ..." entra sozinha.',
   ],
   postpone: () => [`${TOOL} postpone <chave> --quote "<frase do usuário, palavra por palavra>"`, 'Tira uma linha do contrato e a guarda em docs/future; com --drop, quando ele não a quer mais, não guarda. Só vale com a palavra dele: a frase é conferida com o que ele digitou.'],
-  save: () => [`${TOOL} save <slug> [--depends outro-slug] [--order 1] - <<'FIM'`, 'o que é, para quem, e o que o pedido diz sobre isso', 'FIM', `Fica em docs/future/<slug>.md. Para começar: ${TOOL} open <slug>`],
+  save: () => [`${TOOL} save <slug> [--program nome] [--depends outro-slug] [--order 1] - <<'FIM'`, 'o que é, para quem, e o que o pedido diz sobre isso', 'FIM', `Fica em docs/future/<slug>.md. Para começar: ${TOOL} open <slug>`, 'Com --program, as demandas de um mesmo objetivo ganham um arquivo curto, docs/programs/<nome>.md: o que fechou, o que falta, na ordem, e o que cada uma espera. A ferramenta o refaz ao guardar, abrir, fechar e descartar; objetivo e decisões do programa se escrevem ali, fora das marcas.'],
   discard: () => [`${TOOL} discard --reason "<razão>"`, 'Encerra a SPEC sem fechar. O código fica como está; a seção Memória dela vai para as áreas.'],
   pause: () => [`${TOOL} pause "<onde parou e o que vem depois>"`, 'Commita o trabalho na branch da SPEC, com a nota. Quem voltar vê a nota no início da sessão.'],
   announce: () => [`${TOOL} announce`, 'Anuncia a SPEC na branch principal, em docs/claims/<SPEC>.md, para quem trabalha em outro clone ou máquina. Monta o commit e mostra o push; quem publica é você, com o ok do usuário.', 'O open recusa a demanda que já tem aviso. O close e o discard apagam o aviso.'],
-  status: () => [`${TOOL} status`, 'Pedido, contrato com o que já tem prova, código alterado, próximo passo, SPECs em outras branches e demandas guardadas.'],
+  status: () => [`${TOOL} status`, 'Pedido, contrato com o que já tem prova, código alterado, próximo passo, SPECs em outras branches, programas em andamento e demandas guardadas.'],
   context: () => [`${TOOL} context <área,área | assunto>`, 'Regras, decisões, armadilhas e arquivos das áreas. A área "projeto", se existir, vem sempre junto. Com um assunto (ou SPEC aberta), traz também os trechos das SPECs encerradas que falam dele.'],
   note: () => [`${TOOL} note "decisão: <o que foi escolhido, e por quê>"`, `Tipos: ${NOTE_KINDS.join(', ')}. Várias de uma vez, uma por linha, com "-" e a entrada.`, 'Vai para o journal.md da SPEC, que segue com ela para o arquivo. Entram sozinhos: o que o usuário escreveu ou respondeu, as frases que explicam algo nas suas respostas e nas dos subagentes, mudança de contrato, adiamento e pausa.'],
-  links: () => [`${TOOL} links <SPEC>`, 'Para SPEC fechada sem o specctl: leva para o arquivo os links dos outros documentos. O close já faz isso sozinho.'],
+  links: () => [`${TOOL} links <SPEC>`, 'Para SPEC fechada sem o specctl: leva para o arquivo os links dos outros documentos e refaz a lista do programa dela. O close já faz isso sozinho.'],
   why: () => [`${TOOL} why <area/regra>`, 'De onde veio a regra: as SPECs que a criaram ou mudaram, com as linhas do contrato, do fechamento e do journal que falam dela.'],
   search: () => [`${TOOL} search <termos>`, 'Procura em todo o docs/ (áreas, SPECs encerradas, demandas guardadas, guias) e devolve os trechos que mais falam disso, com arquivo e linhas.'],
-  lint: () => [`${TOOL} lint [--fix] [--ci --base origin/main]`, 'Confere o formato das áreas, o índice e se cada "Depende de" aponta para demanda ou SPEC que existe. --fix refaz o índice.', '--ci transforma em erro o aviso de índice e de dependência, e barra SPEC aberta, código sem SPEC e, na SPEC que fechou desde a base, regra sem teste ou que não chegou à área.'],
+  lint: () => [`${TOOL} lint [--fix] [--ci --base origin/main]`, 'Confere o formato das áreas, o índice, os programas e se cada "Depende de" aponta para demanda ou SPEC que existe. --fix refaz o índice e os programas.', '--ci transforma em erro o aviso de índice, de programa e de dependência, e barra SPEC aberta, código sem SPEC e, na SPEC que fechou desde a base, regra sem teste ou que não chegou à área.'],
 };
 
 commands.help = async (rest) => {
@@ -3732,13 +3829,13 @@ export function parseArgs(argv) {
 }
 
 const FLAGS = {
-  open: ['size', 'areas', 'request', 'include-changes'],
+  open: ['size', 'areas', 'request', 'program', 'include-changes'],
   contract: ['reason', 'approved'],
   map: ['read'],
   test: ['all', 'again'],
   close: ['reason', 'message', 'flaky', 'no-memory', 'no-commit'],
   postpone: ['quote', 'drop'],
-  save: ['depends', 'order'],
+  save: ['program', 'depends', 'order'],
   discard: ['reason'],
   pause: ['no-commit'],
   lint: ['fix', 'ci', 'base', 'no-links'],

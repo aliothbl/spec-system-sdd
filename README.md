@@ -129,15 +129,26 @@ Na demanda grande, requisitos, projeto técnico e tarefas ficam num documento s�
 
 ### Várias SPECs em sequência
 
-Demanda que não cabe numa SPEC vira fatias. A primeira se abre, e as outras ficam em `docs/future`, com a ordem e as dependências:
+Demanda que não cabe numa SPEC vira um programa. Cada fatia fica guardada em `docs/future`, com a ordem e as dependências, até ser aberta:
 
 ```sh
-node scripts/specctl.mjs save cobranca-api --depends cobranca-esquema --order 2 - <<'FIM'
+node scripts/specctl.mjs save cobranca-api --program cobranca --order 2 --depends cobranca-esquema - <<'FIM'
 a API de cobrança, em cima do esquema novo
 FIM
 ```
 
-`status` mostra o que está livre e o que espera outra. Quando uma SPEC fecha, a que dependia dela fica livre sozinha. Quem trabalha em outro clone vê o que está em andamento pelos avisos de `docs/claims`, publicados com `announce`.
+A ferramenta mantém um arquivo curto por programa, `docs/programs/cobranca.md`, para saber o que falta sem abrir nenhuma SPEC:
+
+```text
+- [x] cobranca-esquema · SPEC-20260105-0930
+  as tabelas novas de cobrança
+- [ ] cobranca-api · depois de cobranca-esquema
+  a API de cobrança, em cima do esquema novo
+```
+
+A lista é refeita quando uma SPEC é guardada, aberta, fechada ou descartada. O objetivo e as decisões do programa se escrevem no mesmo arquivo, fora das marcas, e ela não mexe neles. Duas SPECs do programa podem fechar em branches paralelas sem conflito nesse arquivo.
+
+`status` mostra quantas fecharam, o que está em desenvolvimento, o que está livre e o que espera outra. Quando uma SPEC fecha, a que dependia dela fica livre sozinha. Quem trabalha em outro clone vê o que está em andamento pelos avisos de `docs/claims`, publicados com `announce`.
 
 ### No Codex
 
@@ -151,6 +162,8 @@ Na primeira vez, o Codex pede que você marque o projeto como confiável e aprov
 | `docs/INDEX.md` | Uma linha por área, gerada pela ferramenta. |
 | `docs/active/<SPEC>/` | A SPEC aberta: `main.md`, com pedido, contrato, desenho e tarefas, e `journal.md`, com o que aconteceu e por quê. |
 | `docs/future/`, `docs/archive/`, `docs/discard/` | Demandas guardadas, SPECs fechadas e descartadas. |
+| `docs/programs/<nome>.md` | As SPECs de um mesmo objetivo: o que fechou, o que falta e o que cada uma espera. |
+| `docs/claims/` | Avisos de SPEC em desenvolvimento, para quem trabalha em outro clone. |
 | `docs/.spec-system.json` | Comandos de teste e ajustes. |
 | `scripts/specctl.mjs` | A ferramenta. |
 | `CLAUDE.md` e `.claude/` | Processo, comandos, revisor e hooks do Claude Code. |
@@ -181,7 +194,7 @@ Ficam em `docs/.spec-system.json`.
 | `search <palavras>` | Achar qualquer coisa em `docs/`, com arquivo e linhas. |
 | `why <area/regra>` | Saber de onde uma regra veio e o que cada SPEC registrou sobre ela. |
 | `note "decisão: <o quê, e por quê>"` | Guardar no journal o que explica o caminho. |
-| `save <nome>` | Anotar uma demanda para depois. |
+| `save <nome>` | Anotar uma demanda para depois. Com `--program <nome>`, dentro de um programa. |
 | `postpone <regra> --quote "<frase>"` | Tirar algo do contrato, com a palavra do usuário. |
 | `announce` | Anunciar a SPEC na branch principal, para quem trabalha em outro clone. |
 | `pause` e `discard` | Parar uma SPEC, guardando o que se aprendeu. |
@@ -193,7 +206,7 @@ Os nomes em português das primeiras instalações da v5 (`abrir`, `fechar`, `--
 
 A migração tem duas partes:
 
-1. **`migrar.mjs`** faz a parte mecânica: cada item de memória vira regra, decisão ou armadilha com chave, e as SPECs encerradas continuam no lugar e continuam sendo lidas. Programas e roadmap viram a ordem e as dependências de cada demanda; o que diziam além disso vai para `docs/guides`. O aviso de SPEC em andamento noutra branch é mantido. O script não grava em pasta com mudança pendente e não faz commit.
+1. **`migrar.mjs`** faz a parte mecânica: cada item de memória vira regra, decisão ou armadilha com chave, e as SPECs encerradas continuam no lugar e continuam sendo lidas. Cada programa continua em `docs/programs`, com o seu texto e a lista refeita. O roadmap vira a ordem das demandas, e o que dizia além disso vai para `docs/guides`. O aviso de SPEC em andamento noutra branch é mantido. O script não grava em pasta com mudança pendente e não faz commit.
 2. **`reescrever.mjs`** conduz a segunda parte, com subagentes: divide as áreas em lotes, transforma o texto corrido em regras com prova, aponta repetidas e suspeitas e só então grava. É o que deixa a memória como se tivesse nascido na v5.
 
 O passo a passo, incluindo SPEC que estava no meio do desenvolvimento e branch antiga que chega depois, está no [SKILL.md](spec-system-init/SKILL.md).

@@ -4,13 +4,15 @@ Um documento só, o `main.md` da SPEC. O que antes eram PRD, techspec e lista de
 
 ## 1. Fatie antes de detalhar
 
-Uma SPEC G é o que uma pessoa consegue revisar de uma vez: até umas 25 linhas de contrato e 10 tarefas. Passou disso, corte em fatias verticais, cada uma entregando algo que já se usa. Abra a primeira e guarde as outras na ordem:
+Uma SPEC G é o que uma pessoa consegue revisar de uma vez: até umas 25 linhas de contrato e 10 tarefas. Passou disso, corte em fatias verticais, cada uma entregando algo que já se usa. Guarde todas num programa, na ordem, e abra a primeira:
 
 ```
-node scripts/specctl.mjs save <slug> --depends <slug-anterior> - <<'FIM'
+node scripts/specctl.mjs save <slug> --program <nome> --order 2 --depends <slug-anterior> - <<'FIM'
 o que esta fatia entrega, para quem, e o que o pedido diz sobre ela
 FIM
 ```
+
+O programa é um arquivo curto, `docs/programs/<nome>.md`, que a ferramenta mantém em dia: o que fechou, o que falta e o que cada fatia espera. Escreva nele, acima da lista, o objetivo e as decisões que valem para todas. Para saber o que vem depois, leia esse arquivo ou o `status`, não as demandas.
 
 ## 2. Entenda o problema
 
