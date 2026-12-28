@@ -100,7 +100,7 @@ describe('notas da v3', () => {
 describe('o resto da memória', () => {
   it('constituição e mapa de arquitetura', () => {
     assert.deepEqual(readPrinciples('# C\n\n<!-- - P-9 — exemplo -->\n- P-1 — Toda migração é reversível (bootstrap, 2026-07-02)\n- Dinheiro em centavos.\n'), [
-      { slug: 'toda-migracao-reversivel', text: 'Toda migração é reversível' },
+      { slug: 'toda-migracao-reversivel', text: 'Toda migração é reversível (bootstrap, 2026-07-02)' },
       { slug: 'dinheiro-centavos', text: 'Dinheiro em centavos.' },
     ]);
     const { map, flows, loose } = readArchitecture('# A\n\n> nota\n\n## Mapa\n\n| Região (path) | Feature | Nota |\n|---|---|---|\n| `src/auth/` | api/auth | x |\n| scripts/ | (sem feature) | y |\n\n## Fluxos transversais\n\n- Compra: web → api\n');
@@ -120,7 +120,7 @@ describe('o resto da memória', () => {
 
   it('SPEC planejada vira pedido, sem campos de controle nem partes vazias', () => {
     const text = futureText({ main: '# SPEC-20260301-0900: Domínio próprio\n\n**Status:** draft\n**Resumo:** Cliente usa o domínio dele.\n\n## Objetivo\nTrazer clientes grandes.\n\n## Escopo\n**DENTRO:**\n- item\n\n**FORA:**\n- item\n\n## Riscos\n—\n\n## Critério de aceite\n- [ ] CNAME confere | verify: `npm t`\n- [ ] `state.md` com entrada\n', depends: ['base'], order: 2 });
-    assert.equal(text, '**Ordem:** 2\n**Depende de:** base\n\n# Domínio próprio\n\nCliente usa o domínio dele.\n\n## Objetivo\n\nTrazer clientes grandes.\n\n## Critério de aceite\n\n- CNAME confere\n');
+    assert.equal(text, '**Ordem:** 2\n**Depende de:** base\n\n# Domínio próprio\n\nCliente usa o domínio dele.\n\n## Objetivo\n\nTrazer clientes grandes.\n\n## Critério de aceite\n\n- CNAME confere (como se conferia: `npm t`)\n');
   });
 
   it('texto corrido entre o cabeçalho e a primeira seção da SPEC planejada fica', () => {
@@ -164,7 +164,7 @@ const V4 = {
   'docs/future/SPEC-20260302-0900-segunda/main.md': '# SPEC-20260302-0900: Segunda\n\n**Status:** draft\n\n## Objetivo\nB.\n',
   'docs/archive/SPEC-20260101-1000-a/main.md': '# SPEC-20260101-1000: A\n\n- [x] feito\n- [ ] exportar em PDF [aceito-incompleto: "deixa pra v2" 2026-01-01 11:00]\n',
   '.claude/commands/spec.md': 'use specctl\n',
-  '.github/workflows/docs-gate.yml': 'jobs:\n  gate-pr:\n    steps:\n      - run: node scripts/specctl.mjs lint --strict\n      - run: node scripts/specctl.mjs audit --pr\n',
+  '.github/workflows/docs-gate.yml': fs.readFileSync(new URL('docs-gate-v4.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n'),
   '.claude/skills/cria-prd/SKILL.md': 'eu mudei esta\n',
   '.claude/settings.json': { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'node scripts/specctl.mjs session-close' }] }] } },
   'CLAUDE.md': '# CLAUDE.md — loja\n\n## HARD BANS (TIER-0)\n\n1. x\n\n## Projeto\n\nLoja.\n',
@@ -179,7 +179,7 @@ describe('projeto inteiro', { concurrency: 3 }, () => {
       assert.equal((await run('git', ['status', '--porcelain'], { cwd: root })).out, '', '--ver não grava nada');
       const { notes, version } = migrate(root);
       assert.equal(version, 'v4.1.0');
-      for (const gone of ['docs/RULES.md', 'docs/rules/ci.md', 'docs/CONSTITUTION.md', 'docs/TAXONOMY.md', 'docs/ARCHITECTURE.md', 'docs/ROADMAP.md', 'docs/claims', '.claude/commands', 'docs/future/SPEC-20260301-0900-primeira']) assert.equal(fs.existsSync(path.join(root, gone)), false, gone);
+      for (const gone of ['docs/RULES.md', 'docs/rules/ci.md', 'docs/CONSTITUTION.md', 'docs/TAXONOMY.md', 'docs/ARCHITECTURE.md', 'docs/ROADMAP.md', '.claude/commands', 'docs/future/SPEC-20260301-0900-primeira']) assert.equal(fs.existsSync(path.join(root, gone)), false, gone);
       has(read('docs/features/projeto.md'), '- **nada-segredo-codigo** — Nada de segredo no código');
       has(read('docs/features/frete.md'), '**Arquivos principais:** src/frete/**', '- **acima-10-kg-custa-50**');
       has(read('docs/features/pedidos.md'), '**Keywords:** pedido, compra, compras');
@@ -277,7 +277,7 @@ describe('projeto inteiro', { concurrency: 3 }, () => {
     const root = await oldProject({ ...V4, [`docs/claims/${flying}.md`]: claim(flying), 'docs/claims/SPEC-20260101-1000-a.md': claim('SPEC-20260101-1000-a') });
     try {
       has(migrate(root).notes.join('\n'), `aviso mantido em docs/claims: ${flying}`);
-      assert.deepEqual(fs.readdirSync(path.join(root, 'docs/claims')), [`${flying}.md`]);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'docs/claims')), ['.gitkeep', `${flying}.md`]);
       has((await run('node', ['scripts/specctl.mjs', 'status'], { cwd: root })).out, `- Prazo (feature/prazo): ${flying}`);
     } finally {
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

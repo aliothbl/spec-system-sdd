@@ -6,6 +6,91 @@ A ideia central: os arquivos Markdown de `docs/` são a fonte da verdade do proj
 
 A versão atual é a **5.0**. Funciona no **Claude Code** e no **Codex**, com a mesma memória e a mesma ferramenta, em projeto de qualquer linguagem. A ferramenta é a `scripts/specctl.mjs`, uma CLI Node.js sem dependências npm.
 
+## Para que serve
+
+Quem desenvolve com IA conhece a cena. Cada sessão começa do zero: o modelo relê o código para descobrir o que já se sabia, repete um caminho que já tinha dado errado, quebra uma regra que ninguém escreveu e, às vezes, entrega menos do que foi pedido sem avisar. Quanto maior o projeto, mais caro isso fica.
+
+O SDD guarda esse conhecimento em arquivos curtos, ao lado do código. O modelo passa por eles antes de mexer em qualquer coisa e os atualiza no fim.
+
+| Sem SDD | Com SDD |
+| --- | --- |
+| A sessão nova procura no código o que o sistema faz. | A sessão recebe o mapa das áreas e só as regras das que vai tocar. |
+| O motivo de uma decisão fica na conversa, que se perde. | O motivo fica na SPEC, e dá para perguntar de onde cada regra veio. |
+| "Pronto" é a palavra do modelo. | A SPEC só fecha com um teste para cada regra do contrato. |
+| O escopo pode encolher em silêncio. | Tirar uma linha do contrato exige a frase de quem pediu. |
+| Trocar de sessão, de pessoa ou de ferramenta é recomeçar. | O trabalho continua do ponto em que parou, no Claude Code ou no Codex. |
+
+## Quanto se ganha
+
+**Num projeto grande, a mesma demanda saiu em menos da metade do tempo, com 64% menos tokens lidos e 59% menos custo, com qualidade equivalente.**
+
+**E o ganho cresce com o uso: quanto maior o projeto e quanto mais documentação no padrão do kit, melhor ele fica.** É a conclusão do nosso benchmark, explicada [logo abaixo](#quanto-mais-se-usa-melhor-fica).
+
+O teste refez uma demanda grande de um projeto real, com 1,4 milhão de linhas de código, mais de 2 mil arquivos-fonte e 274 SPECs encerradas. Cada lado partiu do mesmo código, com o mesmo pedido e o mesmo modelo (Claude Opus 5.6), e foi sozinho até o fim. "Sem SDD" é o projeto sem nenhuma documentação, só com o código e os comentários dele.
+
+| | Sem SDD | SDD v4.1 | SDD v5 | v5 contra sem SDD |
+| --- | --- | --- | --- | --- |
+| Tempo até a entrega | 161 min | 127 min | **74 min** | **−54%** |
+| Tokens lidos | 86,3 milhões | 46,2 milhões | **31,0 milhões** | **−64%** |
+| Tokens gerados | 740 mil | 459 mil | **311 mil** | **−58%** |
+| Custo, pela tabela da API | US$ 49,01 | US$ 30,99 | **US$ 20,28** | **−59%** |
+| Testes ocultos aprovados, de 35 | 34 | 33 a 35 | 32 a 34 | de 0 a 2 a menos |
+| Defeitos graves na revisão às cegas | 1 | nenhum na primeira revisão, 1 na segunda | nenhum | – |
+
+O tempo e os tokens dos kits já incluem abrir, documentar e fechar a SPEC, além dos subagentes e do revisor.
+
+- **De onde vem o ganho.** Ao abrir a SPEC, o modelo recebe as regras das áreas certas e para de procurar. A v5 começou a escrever código aos 12 minutos; a v4.1, aos 43.
+- **O ganho medido é de velocidade e de custo, não de acerto.** Nos testes ocultos, a v5 ficou de zero a dois atrás do lado sem SDD. Na revisão às cegas, não teve defeito grave.
+
+### Quanto mais se usa, melhor fica
+
+Cada SPEC encerrada deixa na memória as regras, as decisões e as armadilhas que descobriu, já no formato que a próxima vai ler. O kit trabalha para a demanda de hoje e prepara a seguinte. Três resultados do benchmark apontam na mesma direção:
+
+**1. Quanto maior o projeto, maior o ganho.** O que o SDD poupa é a procura, e ela cresce com o código.
+
+| Projeto | Tempo da v5 contra trabalhar sem SDD | Custo |
+| --- | --- | --- |
+| Pequeno, 700 linhas | 26% a mais | 26% a mais |
+| Grande, 1,4 milhão de linhas | **54% a menos** | **59% a menos** |
+
+**2. Quanto mais documentação no padrão, maior o ganho.** A mesma demanda do projeto grande, mudando o que o modelo tinha para ler:
+
+| O que o modelo tinha | Tempo | Tokens lidos | Custo |
+| --- | --- | --- | --- |
+| Só o código | 161 min | 86,3 milhões | US$ 49,01 |
+| Um resumo das regras em Markdown, sem kit | 135 min | 59,5 milhões | US$ 37,86 |
+| v5, com a documentação completa ainda em texto corrido | 110 min | 49,7 milhões | US$ 33,63 |
+| **v5, com a mesma documentação no padrão dela** | **74 min** | **31,0 milhões** | **US$ 20,28** |
+
+Entre as duas últimas linhas, o kit é o mesmo e a documentação é a mesma, só que reescrita e conferida no padrão da v5. Isso valeu 33% do tempo e 40% do custo.
+
+**3. A memória cresce sem pesar.** A leitura é em camadas. Num teste com 40 áreas e 1.000 regras, a sessão começou com 4 mil caracteres, e abrir uma SPEC em três áreas mostrou 15 mil. As outras 37 áreas nem foram lidas.
+
+Projeto que usa a v5 desde o começo chega a esse padrão sozinho, SPEC a SPEC. Quem traz uma documentação antiga pode reescrevê-la de uma vez: no projeto grande, com 12 MB de documentos, isso custou US$ 267 e umas duas horas, uma vez só, fora das tabelas.
+
+### Em projeto pequeno
+
+Aqui o SDD não acelera. Em seis tarefas numa loja de 700 linhas, todos os lados passaram em todos os testes ocultos, e a v5 gastou cerca de 1,3 vez o tempo e o custo de trabalhar sem kit:
+
+| Soma das seis tarefas | Sem SDD | SDD v4.1 | SDD v5 |
+| --- | --- | --- | --- |
+| Tempo | 51 min | 91 min | 65 min |
+| Custo, pela tabela da API | US$ 14,06 | US$ 28,90 | US$ 17,73 |
+
+Num código desse tamanho o modelo lê tudo em um minuto, e não há busca a poupar. O que se compra ali é a memória: cada regra com o seu teste, cada decisão com o seu motivo. É ela que rende quando o projeto cresce.
+
+### Como foi medido, e o que isso não prova
+
+- **Testes ocultos.** São 35, que os agentes não conheciam: 18 adaptados da entrega original e 17 escritos só a partir do pedido. Onde há dois números, o menor segue o pedido ao pé da letra e o maior aceita outra leitura razoável dele.
+- **Revisão às cegas.** Os revisores receberam as entregas embaralhadas, sem saber de quem eram. Foram duas rodadas: o lado sem SDD só entrou na primeira, a v5 da tabela só na segunda, e a v4.1 nas duas.
+- **Tokens lidos** somam tudo o que entrou no modelo a cada chamada, quase tudo vindo do cache.
+- **No projeto grande, é uma execução por lado, numa demanda só.** A distância é grande para ser acaso, mas o número exato pode mudar em outra demanda.
+- **O ganho crescente é conclusão, não medida direta.** Ele vem da comparação entre projetos e entre documentações. Não acompanhamos um mesmo projeto por meses.
+- **A v5 foi corrigida no meio do caminho.** Na primeira tentativa, na mesma demanda, ela levou 159 min e custou US$ 67,30, mais que todos os outros lados. O teste mostrou o que estava errado, e a tabela traz o resultado depois da correção.
+- **Os lados não rodaram todos ao mesmo tempo.** A pausa que a v4.1 teve por limite de uso foi descontada.
+
+As medições são de dezembro de 2026.
+
 ## O que a v5 garante
 
 - **O contrato só diminui com a palavra do usuário.** Cada SPEC tem um contrato, com uma linha por regra que nasce, muda ou morre. Depois de lacrado, tirar uma linha exige a frase de quem pediu.
@@ -76,6 +161,7 @@ Prefere rodar direto, sem o assistente? Na raiz do projeto, com `<kit>` no lugar
 | Ver o plano de migração, sem mudar nada | `node <kit>/scripts/migrar.mjs . --ver` |
 | Migrar | `node <kit>/scripts/migrar.mjs .` |
 | Migrar com SPEC aberta, guardando-a para depois | `node <kit>/scripts/migrar.mjs . --guardar-abertas` |
+| Converter o que uma branch antiga trouxe no merge | `node <kit>/scripts/migrar.mjs . --restos` |
 
 ### 4. Confira os comandos de teste
 
@@ -206,7 +292,7 @@ Os nomes em português das primeiras instalações da v5 (`abrir`, `fechar`, `--
 
 A migração tem duas partes:
 
-1. **`migrar.mjs`** faz a parte mecânica: cada item de memória vira regra, decisão ou armadilha com chave, e as SPECs encerradas continuam no lugar e continuam sendo lidas. Cada programa continua em `docs/programs`, com o seu texto e a lista refeita. O roadmap vira a ordem das demandas, e o que dizia além disso vai para `docs/guides`. O aviso de SPEC em andamento noutra branch é mantido. O script não grava em pasta com mudança pendente e não faz commit.
+1. **`migrar.mjs`** faz a parte mecânica: cada item de memória vira regra, decisão ou armadilha com chave, e as SPECs encerradas continuam no lugar e continuam sendo lidas. Cada programa continua em `docs/programs`, com o seu texto e a lista refeita. O roadmap vira a ordem das demandas, e o que dizia além disso vai para `docs/guides`. O aviso de SPEC em andamento noutra branch é mantido. SPEC que não terminou leva o journal e as provas para `docs/future/<nome>/`, e eles voltam com ela quando for aberta. Workflow que o projeto ajustou fica como está. O plano lista os scripts e testes do projeto que ainda dependem do formato antigo. O script não grava em pasta com mudança pendente e não faz commit.
 2. **`reescrever.mjs`** conduz a segunda parte, com subagentes: divide as áreas em lotes, transforma o texto corrido em regras com prova, aponta repetidas e suspeitas e só então grava. É o que deixa a memória como se tivesse nascido na v5.
 
 O passo a passo, incluindo SPEC que estava no meio do desenvolvimento e branch antiga que chega depois, está no [SKILL.md](spec-system-init/SKILL.md).

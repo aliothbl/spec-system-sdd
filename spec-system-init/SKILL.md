@@ -27,7 +27,7 @@ Precisa de git e de Node 18 ou mais novo. O projeto não precisa ser em Node.
 node "${CLAUDE_SKILL_DIR}/scripts/instalar.mjs" .
 ```
 
-Pode rodar quantas vezes quiser. Ele grava `scripts/specctl.mjs`, as skills `/spec-*`, o revisor, os hooks (somados aos que já existem), o bloco do `CLAUDE.md` e do `AGENTS.md` (só entre as marcas `sdd:`) e o manifesto. Memória, ajustes do manifesto e o resto desses arquivos ficam como estão. Em projeto do GitHub, grava também `.github/workflows/docs-gate.yml`; se o que está lá já chama `specctl.mjs lint`, não mexe nele e avisa na saída.
+Pode rodar quantas vezes quiser. Ele grava `scripts/specctl.mjs`, as skills `/spec-*`, o revisor, os hooks (somados aos que já existem), o bloco do `CLAUDE.md` e do `AGENTS.md` (só entre as marcas `sdd:`) e o manifesto. Memória, ajustes do manifesto e o resto desses arquivos ficam como estão. Em projeto do GitHub, grava também `.github/workflows/docs-gate.yml`; se o que está lá já usa o `specctl.mjs`, não mexe nele e avisa na saída.
 
 **Codex.** O mesmo projeto serve aos dois: `.agents/skills` (lá se chama com `$spec`), `.codex/agents`, `.codex/hooks.json` e o `AGENTS.md` saem na mesma instalação. Avise o usuário de que o Codex só lê isso em projeto confiável e só roda hook depois que ele aprova uma vez, em `/hooks`; quando o kit muda um hook, ele pede de novo. Sem os hooks o ciclo funciona, mas o pedido do usuário não entra sozinho na SPEC. Não quer nada disso no projeto? `--sem-codex`.
 
@@ -54,13 +54,13 @@ node "${CLAUDE_SKILL_DIR}/scripts/migrar.mjs" . --ver
 
 `--ver` só mostra o plano. Ele recusa pasta com mudança não commitada e projeto com SPEC aberta na branch: feche cada uma com a versão antiga, ou acrescente `--guardar-abertas`, que as leva para `docs/future` com o contrato e o que já foi anotado. Mostre ao usuário o que sai, o que vira o quê e a lista "confira". Com o ok, rode sem `--ver`, numa branch própria.
 
-O que acontece: cada item de "Estado atual" vira uma regra com chave; decisões, armadilhas e alternativas rejeitadas mantêm nome e origem; constituição e fluxos vão para a área `projeto`; cada programa continua em `docs/programs/<nome>.md`, com o seu texto e a lista agora refeita pela ferramenta; o roadmap vira a ordem das demandas, e o que dizia além disso vai para `docs/guides`; o aviso (claim) de SPEC que está em outra branch continua em `docs/claims`; SPECs planejadas viram demandas guardadas, com ordem, dependências, anotações de pesquisa e o id antigo; os links para elas são refeitos. O resto de cada área fica como estava. `archive`, `discard`, guias e evidências continuam no lugar e continuam sendo lidos.
+O que acontece: cada item de "Estado atual" vira uma regra com chave; decisões, armadilhas e alternativas rejeitadas mantêm nome e origem; constituição e fluxos vão para a área `projeto`; cada programa continua em `docs/programs/<nome>.md`, com o seu texto e a lista agora refeita pela ferramenta; o roadmap vira a ordem das demandas, e o que dizia além disso vai para `docs/guides`; o aviso (claim) de SPEC que está em outra branch continua em `docs/claims`; SPECs planejadas viram demandas guardadas, com ordem, dependências, anotações de pesquisa, o jeito como cada critério era conferido e o id antigo; o journal e as provas de cada uma vão para `docs/future/<nome>/` e voltam para a pasta da SPEC no `open`; os links para o que mudou de lugar são refeitos. Hook que chegava ao `specctl` antigo sai, mesmo passando por um script do projeto; o workflow `docs-gate.yml` só é trocado se for igual ao que a v4 instalava. O resto de cada área fica como estava. `archive`, `discard`, guias e evidências continuam no lugar e continuam sendo lidos.
 
 Depois:
 
 1. Trate cada ponto da lista "confira". No `CLAUDE.md`, tire o que descreve o processo antigo (pastas, `state.md`, scripts que saíram) e deixe o que é do projeto; o que valer para qualquer mudança cabe em `docs/features/projeto.md`, uma regra por linha.
-2. Procure no código, no CI e nos scripts quem ainda chama um arquivo que saiu (`git grep` pelos nomes que o plano listou).
-3. Confira os comandos de teste, como no passo 2, e commite. A reescrita parte desse commit.
+2. Acerte os scripts, testes e workflows que o plano listou: os que leem `docs/.spec-system.json` (as chaves mudaram de nome), os que chamam comando antigo do `specctl` e os que chamam um arquivo que saiu. Sem isso o CI e os scripts do projeto quebram. Rode os testes deles antes de commitar.
+3. Confira os comandos de teste, como no passo 2, e o `tempo_limite_min`, se a suíte passa de 20 minutos. Commite. A reescrita parte desse commit.
 
 ### Reescrita
 
@@ -94,8 +94,8 @@ Rode a suíte do que foi tocado (fora de `docs/`, só entram comentários), most
 
 A migração já está na principal e alguém traz uma branch feita na versão antiga:
 
-1. A partir da principal, crie uma branch e faça o merge da antiga. Conflito em arquivo do processo antigo que a v5 removeu: aceite o da branch, o próximo passo o converte.
-2. `migrar.mjs . --restos` converte as SPECs e as áreas que voltaram no formato antigo. Commite.
+1. A partir da principal, crie uma branch e faça o merge da antiga. Conflito em arquivo do processo antigo que a v5 removeu: aceite o da branch, o próximo passo o converte. Conflito na SPEC em andamento: em `docs/active`, vale o da branch; em `docs/future`, o da principal.
+2. `migrar.mjs . --restos` converte as SPECs e as áreas que voltaram no formato antigo, com o journal e as provas. Ele recusa documento com marca de conflito. Commite, e abra a SPEC com `open <nome>` para continuar.
 3. Se ele disser que uma área voltou: `reescrever.mjs preparar . --ramo <branch antiga>` separa só o que a branch mudou, e o caminho é o mesmo da reescrita.
 
 ## 4. Memória inicial de um projeto que já tem código

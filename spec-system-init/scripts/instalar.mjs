@@ -95,12 +95,24 @@ export function insertBlock(text, block) {
   return `${title}${block.trim()}\n${text.slice(title.length).trim() ? `\n${text.slice(title.length).trimStart()}` : ''}`;
 }
 
-/** Junta os hooks do kit aos do usuário, trocando apenas os que chamam o specctl. */
-export function mergeHooks(settings, hooks) {
+/** O que um hook roda, com o que ele traz em base64 já decodificado: há projeto que chama o specctl por um script próprio e esconde assim o comando. */
+export const hookText = (hook) => {
+  const text = `${hook.command ?? ''} ${(hook.args ?? []).join(' ')}`;
+  return [text, ...[...text.matchAll(/['"]([A-Za-z0-9+/]{8,}={0,2})['"]/g)].map(([, code]) => Buffer.from(code, 'base64').toString('utf8')).filter((plain) => /^[\x20-\x7e]+$/.test(plain))].join(' ');
+};
+/** Comandos que só o specctl da v4 tinha: hook que os chama falha a cada mensagem. */
+const OLD_HOOK = /\bspecctl\b[\s\S]*\b(?:capsule|guard-read|guard-write|stamp-check|session-close)\b/;
+
+/** Junta os hooks do kit aos do usuário, trocando apenas os que chamam o specctl. `old` diz que outros são da versão antiga. */
+export function mergeHooks(settings, hooks, old = () => false) {
   const result = { ...settings, hooks: { ...settings.hooks } };
-  const ours = (entry) => (entry.hooks ?? []).some((hook) => /specctl\.mjs/.test(`${hook.command ?? ''} ${(hook.args ?? []).join(' ')}`));
+  const ours = (hook) => /specctl\.mjs/.test(hookText(hook)) || OLD_HOOK.test(hookText(hook)) || old(hook);
   for (const event of new Set([...Object.keys(result.hooks), ...Object.keys(hooks)])) {
-    const kept = (result.hooks[event] ?? []).filter((entry) => !ours(entry));
+    // Um hook do usuário pode dividir a entrada com um nosso: sai só o nosso.
+    const kept = (result.hooks[event] ?? []).flatMap((entry) => {
+      const rest = (entry.hooks ?? []).filter((hook) => !ours(hook));
+      return rest.length === (entry.hooks ?? []).length ? [entry] : rest.length ? [{ ...entry, hooks: rest }] : [];
+    });
     const merged = [...kept, ...(hooks[event] ?? [])];
     if (merged.length) result.hooks[event] = merged;
     else delete result.hooks[event];
@@ -214,7 +226,7 @@ export function install(root, options = {}) {
   const settingsFile = '.claude/settings.json';
   const settings = current(settingsFile) ? readJson(at(settingsFile), null) : {};
   if (!settings) throw new Error(`${settingsFile} não é um JSON válido; corrija antes de instalar`);
-  const merged = mergeHooks(options.permitir ? allowTool(settings) : settings, JSON.parse(template('hooks.json')));
+  const merged = mergeHooks(options.permitir ? allowTool(settings) : settings, JSON.parse(template('hooks.json')), options.hookAntigo);
   write(settingsFile, `${JSON.stringify(merged, null, 2)}\n`);
   if (!options.semCodex) {
     for (const file of fs.readdirSync(path.join(TEMPLATES, 'skills'), { recursive: true }).map((name) => name.replace(/\\/g, '/'))) {
@@ -228,7 +240,7 @@ export function install(root, options = {}) {
     const file = '.codex/hooks.json';
     const mine = current(file) ? readJson(at(file), null) : {};
     if (!mine) throw new Error(`${file} não é um JSON válido; corrija antes de instalar`);
-    write(file, `${JSON.stringify(mergeHooks(mine, codexHooks(JSON.parse(template('hooks.json')))), null, 2)}\n`);
+    write(file, `${JSON.stringify(mergeHooks(mine, codexHooks(JSON.parse(template('hooks.json'))), options.hookAntigo), null, 2)}\n`);
   }
   const allowed = PERMISSIONS.every((rule) => merged.permissions?.allow?.includes(rule));
 
@@ -244,8 +256,8 @@ export function install(root, options = {}) {
   const remote = git('remote', 'get-url', 'origin').stdout ?? '';
   const gate = '.github/workflows/docs-gate.yml';
   const wanted = !options.semCi && (/github\.com/.test(remote) || fs.existsSync(at('.github')));
-  // O projeto ajusta o workflow (um if: no job, outro runner). Se ele já chama o specctl, é dele.
-  const kept = wanted && !options.trocarCi && /^[^#\n]*specctl\.mjs["']? +lint\b/m.test(current(gate)) ? [gate] : [];
+  // O projeto ajusta o workflow (um if: no job, outro runner, um script próprio no meio). Se ele já usa o specctl, é dele.
+  const kept = wanted && (options.manterCi || (!options.trocarCi && /^[^#\n]*specctl\.mjs\b/m.test(current(gate)))) ? [gate] : [];
   if (wanted && !kept.length) write(gate, template('ci/docs-gate.yml'));
 
   fs.mkdirSync(at('docs/features'), { recursive: true });

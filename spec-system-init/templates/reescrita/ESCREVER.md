@@ -46,7 +46,7 @@ Nos nomes de arquivo, a barra de uma área vira `--` (`loja/caixa` → `loja--ca
 - **Regra** é comportamento que alguém poderia quebrar sem perceber: uma ou duas frases, com números, limites, nomes exatos de comando, campo ou erro, e a exceção se houver. Um comportamento por linha. Diga o que o sistema faz hoje, não como chegou lá.
 - **Decisão** é escolha com motivo e custo. **Gotcha** é armadilha que já custou caro ou que o código não mostra. **Rejeitado** é caminho descartado, com o motivo.
 - **Chave:** minúsculas, sem acento, com hífen, até 5 palavras, diz o assunto. Não se repete na área.
-- **SPEC de origem:** a que fez a regra ser o que é hoje, entre parênteses no fim. Trecho antigo às vezes cita só os últimos dígitos: ache a pasta em `docs/archive`. Sem origem conhecida, não ponha nada.
+- **SPEC de origem:** a que fez a regra ser o que é hoje, entre parênteses no fim. Trecho antigo às vezes cita só os últimos dígitos: ache a pasta em `docs/archive`. Se o original traz o id inteiro, com o nome, mantenha: há outra SPEC do mesmo minuto. Sem origem conhecida, não ponha nada.
 - Nada de texto corrido fora das quatro seções. Tudo o que vale hoje no original vira item: nenhuma regra, limite, decisão ou armadilha viva pode se perder. Não junte várias numa frase vaga, e não registre o que se vê batendo o olho no código.
 - Pendência ou "ainda não" só entra se continua verdade no código, dita como limite atual.
 - Mais de 60 regras: divida por assunto em `areas/<área>/<parte>.md`, cada parte com o formato completo, e deixe em `areas/<área>.md` o que é comum. Nas provas e nos destinos, a chave leva a parte: `<parte>/<chave>`.

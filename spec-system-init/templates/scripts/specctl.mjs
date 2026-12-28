@@ -238,9 +238,11 @@ export function splitPassages(text) {
   return passages;
 }
 
-const RULE = new RegExp(`^- \\*\\*(${SLUG})\\*\\*\\s*(?:—|:|-)\\s*(.+?)(?:\\s*\\((SPEC-\\d{8}-\\d{4})\\))?$`);
+const RULE = new RegExp(`^- \\*\\*(${SLUG})\\*\\*\\s*(?:—|:|-)\\s*(.+?)(?:\\s*\\((SPEC-\\d{8}-\\d{4}(?:-[a-z0-9-]+)?)\\))?$`);
 const ruleLine = (slug, text, spec) => `- **${slug}** — ${text}${spec ? ` (${spec})` : ''}`;
 const shortId = (id) => /^SPEC-\d{8}-\d{4}/.exec(id)?.[0] ?? id;
+/** Como uma regra cita a SPEC de que veio: pela data e hora ou, se outra SPEC tem as mesmas, pelo id inteiro. */
+const originOf = (id) => (['active', 'archive', 'discard'].some((phase) => specDirs(phase).some((other) => other !== id && shortId(other) === shortId(id))) ? id : shortId(id));
 
 function headerField(lines, names) {
   const start = lines.findIndex((line) => names.some((name) => line.startsWith(`**${name}:**`)));
@@ -278,7 +280,8 @@ export function parseArea(name, text) {
     problems,
     summary: headerField(header, ['Resumo']),
     keywords: splitList(headerField(header, ['Keywords', 'Palavras'])),
-    files: splitList(headerField(header, ['Arquivos principais', 'Arquivos'])),
+    // "src/fila/" é a pasta com o que está dentro dela.
+    files: splitList(headerField(header, ['Arquivos principais', 'Arquivos'])).map((file) => (file.endsWith('/') ? `${file}**` : file)),
     guides: splitList(headerField(header, [GUIDES])),
     decisions: bullets('decisions').filter((line) => !/\[(obsoleta|substitu)/.test(line)),
     traps: bullets('traps'),
@@ -1592,7 +1595,7 @@ function planMemory(spec, areas, changed) {
   const created = new Set();
   const summaries = new Set();
   const seal = spec.state('lacre', { antes: {} });
-  const origin = shortId(spec.id);
+  const origin = originOf(spec.id);
   const editor = (name) => {
     if (!editors.has(name)) {
       if (!areas.has(name)) created.add(name);
@@ -1937,10 +1940,11 @@ const journalEntries = (dir) => read(`${dir}/journal.md`).split('\n').map((text,
 
 // ───────────────────────────────────────────── leitura em camadas
 
-const lineCount = (file) => (exists(file) ? read(file).split('\n').length : 0);
+const isFile = (file) => exists(file) && fs.statSync(at(file)).isFile();
+const lineCount = (file) => (isFile(file) ? read(file).split('\n').length : 0);
 
 function areaHead(area) {
-  const listed = area.files.slice(0, 25).map((file) => (exists(file) ? `${file} (${lineCount(file)})` : file));
+  const listed = area.files.slice(0, 25).map((file) => (isFile(file) ? `${file} (${lineCount(file)})` : file));
   return [
     `## ${area.name}${area.summary ? `: ${area.summary}` : ''}`,
     `arquivos (linhas): ${listed.join(', ') || '(nenhum registrado)'}${area.files.length > 25 ? ` e mais ${area.files.length - 25}` : ''}`,
@@ -2468,6 +2472,12 @@ commands.open = async (rest, flags) => {
   }
   const id = former && !taken ? former : `SPEC-${now().replace(/[-:]/g, '').replace(' ', '-')}-${slug}`;
   const dir = `docs/active/${id}`;
+  // O journal e as provas que a demanda já tinha seguem com a SPEC.
+  const kept = exists(`docs/future/${slug}`) ? filesUnder(`docs/future/${slug}`) : [];
+  if (kept.length) {
+    fs.mkdirSync(at('docs/active'), { recursive: true });
+    retry(() => fs.renameSync(at(`docs/future/${slug}`), at(dir)));
+  }
   write(`${dir}/main.md`, [
     `# ${id}: ${title}`,
     '',
@@ -2496,6 +2506,7 @@ commands.open = async (rest, flags) => {
   say(
     `aberta: ${id} · porte ${size} · branch ${branch}${created ? ` (criada a partir de ${base})` : ''}`,
     `arquivo: ${dir}/main.md${request ? '' : ' (o pedido ficou em branco: preencha com as palavras do usuário)'}`,
+    ...(kept.length ? [`veio com a demanda: ${unique(kept.map((file) => file.slice(`docs/future/${slug}/`.length).replace(/\/.*$/, '/'))).join(', ')} (${plural(kept.length, 'arquivo', 'arquivos')}), agora em ${dir}`] : []),
     ...(guessed && request ? [`pedido, pela última mensagem do usuário: "${oneLine(request, 160)}". Se não é este, troque em ## Pedido`] : []),
     ...(flags.areas ? [] : [`áreas escolhidas pelas palavras do pedido: ${chosen.join(', ')}`]),
     ...(dirty.length ? [`já estavam alterados e ficam fora desta SPEC: ${dirty.slice(0, 8).join(', ')}${dirty.length > 8 ? '…' : ''}`, `  se fazem parte dela: ${TOOL} open --include-changes`] : []),
@@ -2874,11 +2885,13 @@ function movedLinks({ move = null, writes = new Map(), busy = new Set(), only = 
   });
   const findHome = (target) => {
     if (move && `${target}/`.startsWith(`${move.from}/`)) return `${move.to}${target.slice(move.from.length)}`;
-    const slug = /^docs\/future\/([\w-]+)\.md$/.exec(target)?.[1];
+    const [, slug, inside] = /^docs\/future\/([\w-]+)(?:\.md|(\/.+))$/.exec(target) ?? [];
     const [, id, rest = ''] = /^docs\/(?:active|archive|discard)\/(SPEC-\d{8}-\d{4}-[\w-]+)(\/.*)?$/.exec(target) ?? [];
     if ((!slug && !id) || there(target)) return null;
     const home = slug ? homeOfDemand(slug) : homes.find((spec) => spec.id === id);
     if (!home || (only && home !== moving)) return null;
+    // O que a demanda trazia na pasta dela só se segue quando está mesmo com a SPEC.
+    if (inside) return there(`${home === moving ? move.from : home.dir}${inside}`) ? `${home.dir}${inside}` : null;
     const found = `${home.dir}${slug ? '/main.md' : rest}`;
     return home === moving || there(found) ? found : null;
   };
@@ -3346,7 +3359,7 @@ commands.discard = async (rest, flags) => {
   for (const { area: name, kind, slug, text } of lessons) {
     const area = ownerOf(name, areas);
     if (!editors.has(area)) editors.set(area, editArea(read(areaFile(area))));
-    editors.get(area).set(MEMORY_SECTION[kind], slug ?? slugify(text), ruleLine(slug ?? slugify(text), text, shortId(spec.id)));
+    editors.get(area).set(MEMORY_SECTION[kind], slug ?? slugify(text), ruleLine(slug ?? slugify(text), text, originOf(spec.id)));
   }
   const sections = [...spec.sections.filter(({ title, lines }) => title === null || lines.join('').trim()), { title: 'Descarte', lines: [`${now()}: ${flags.reason}`] }];
   const discard = `docs/discard/${spec.id}`;

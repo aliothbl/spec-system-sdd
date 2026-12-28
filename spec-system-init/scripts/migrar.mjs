@@ -15,7 +15,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { joinSections, sameIdea, slugify, splitSections } from '../templates/scripts/specctl.mjs';
-import { install } from './instalar.mjs';
+import { hookText, install } from './instalar.mjs';
 import { rebase } from './reescrever.mjs';
 
 const SPEC = /SPEC-\d{8}-\d{4}/;
@@ -62,7 +62,7 @@ function readBlocks(lines) {
     if (title) {
       const delta = /^Delta de estado/i.test(title[1]);
       heading = delta ? null : title[1];
-      origin = SPEC.exec(title[1])?.[0] ?? null;
+      origin = SPEC_FULL.exec(title[1])?.[0] ?? null;
       open = null;
     } else if (topic) {
       open = { text: topic[1].trim(), heading, origin };
@@ -93,24 +93,26 @@ function freeSlug(used, ...texts) {
   used.add(slug);
   return slug;
 }
+const shortSpec = (cited) => SPEC.exec(cited)[0];
 const entry = (slug, text, spec) => `- **${slug}** — ${text}${spec ? ` (${spec})` : ''}`;
 
-function toRules(blocks) {
+function toRules(blocks, origin) {
   const used = new Set();
-  return blocks.filter((block) => block.text && !NOTHING.test(block.text)).map(({ text, heading, origin }) => {
-    const tail = /\s*\((SPEC-\d{8}-\d{4})[^)]*\)\.?$/.exec(text);
+  return blocks.filter((block) => block.text && !NOTHING.test(block.text)).map(({ text, heading, origin: named }) => {
+    const tail = /\s*\((SPEC-\d{8}-\d{4}[\w-]*)[^)]*\)\.?$/.exec(text);
+    const cited = tail?.[1] ?? named;
     const { label, rest } = splitLabel(tail ? text.slice(0, tail.index) : text);
     const full = [heading, label, rest].filter(Boolean).join(': ');
-    return { slug: freeSlug(used, label, rest), text: full, spec: tail?.[1] ?? origin };
+    return { slug: freeSlug(used, label, rest), text: full, spec: cited && origin(cited) };
   });
 }
 
-/** Decisão, armadilha ou alternativa, nos formatos da v3 e da v4. Devolve null para o que já tinha sido substituído. */
-export function readNote(raw) {
+/** Decisão, armadilha ou alternativa, nos formatos da v3 e da v4. Devolve null para o que já tinha sido substituído. `origin` diz como citar a SPEC. */
+export function readNote(raw, origin = shortSpec) {
   if (/\[(?:obsoleta|substitu)/i.test(raw)) return null;
   let text = raw.replace(/\s*\((?:citado por|citada por)[^)]*\)/gi, '').trim();
   let spec = null;
-  const owner = /^(?:bootstrap|(SPEC-\d{8}-\d{4})\S*)\s*\|\s*/.exec(text);
+  const owner = /^(?:bootstrap|(SPEC-\d{8}-\d{4}[\w-]*)\S*)\s*\|\s*/.exec(text);
   if (owner) {
     spec = owner[1] ?? null;
     text = text.slice(owner[0].length);
@@ -118,19 +120,19 @@ export function readNote(raw) {
   const cut = / (?:—|–) /.exec(text);
   const head = cut ? text.slice(0, cut.index) : '';
   let body = cut ? text.slice(cut.index + cut[0].length).trim() : text;
-  spec ??= SPEC.exec(head)?.[0] ?? null;
+  spec ??= SPEC_FULL.exec(head)?.[0] ?? null;
   const name = bare(head.replace(/\[ativa\]/i, '').replace(/^DEC-\d{8}-\d{4}-/, '').replace(/\s*\((?:origem:[^)]*|bootstrap[^)]*|[^)]*SPEC-\d{8}[^)]*|[^)]*\d{4}-\d{2}-\d{2}[^)]*)\)/gi, ''));
   // Travessão no meio de uma frase comprida não separa nome de texto.
-  if (name.length > 80) return { name: '', body: text, spec };
+  if (name.length > 80) return { name: '', body: text, spec: spec && origin(spec) };
   const verdict = /^rejeitad[oa]s?\b(?:\s+(?:antes do bootstrap|(?:em|na|no)\s+\S+(?:\s+\d{2}:\d{2})?))?\s*(?:\([^)]*\))?\s*[.:;,—-]?\s*/i.exec(body);
   if (verdict && verdict[0].length < body.length) {
-    spec ??= SPEC.exec(verdict[0])?.[0] ?? null;
+    spec ??= SPEC_FULL.exec(verdict[0])?.[0] ?? null;
     body = body.slice(verdict[0].length);
   }
-  return { name, body, spec };
+  return { name, body, spec: spec && origin(spec) };
 }
 
-function toNotes(blocks) {
+function toNotes(blocks, origin) {
   const used = new Set();
   const raw = [];
   for (const block of blocks) {
@@ -147,7 +149,7 @@ function toNotes(blocks) {
   for (const item of raw) {
     const text = typeof item === 'string' ? item : `**${bare(item.heading)}** — ${item.parts.join(' ')}`;
     if (NOTHING.test(text)) continue;
-    const note = readNote(text);
+    const note = readNote(text, origin);
     if (!note) {
       retired++;
       continue;
@@ -161,6 +163,34 @@ function toNotes(blocks) {
 function toPath(text, isDir) {
   const file = bare(text.split(/ (?:—|–|-) | \(/)[0]).replace(/\\/g, '/').replace(/^\.\//, '');
   return !/[*?{]/.test(file) && (file.endsWith('/') || isDir(file)) ? `${file.replace(/\/$/, '')}/**` : file;
+}
+
+/** Os itens de uma lista separada por vírgula; a que está entre parênteses ou chaves é do próprio item, e a que vem depois do travessão, da descrição dele. */
+function splitItems(text) {
+  const items = [''];
+  let depth = 0;
+  let told = false;
+  for (const part of text.split(/([(){},]| (?:—|–) )/)) {
+    if (/^[({]$/.test(part)) depth++;
+    else if (/^[)}]$/.test(part)) depth--;
+    else if (/^ [—–] $/.test(part)) told = true;
+    if (part === ',' && depth <= 0 && !told) items.push('');
+    else items[items.length - 1] += part;
+  }
+  return items.map((item) => item.trim()).filter(Boolean);
+}
+
+/** Os caminhos de uma linha do mapa. Em "`agente/leitura/`, `envio/`", o segundo é vizinho do primeiro. */
+function regionPaths(region, isDir, exists) {
+  const paths = [];
+  let before = '';
+  for (const item of splitItems(region)) {
+    const near = before && !exists(item) ? path.posix.join(path.posix.dirname(before.replace(/\/$/, '')), item) : item;
+    const place = exists(near) || /[*?{]/.test(near) ? near : item;
+    if (exists(place)) before = place;
+    paths.push(toPath(place, isDir));
+  }
+  return paths;
 }
 
 /** Arquivos e pastas do projeto que o texto cita, do mais citado ao menos. Sem nenhum caminho, valem os pacotes citados pelo nome. */
@@ -210,27 +240,27 @@ function isList(lines) {
   return !lines.some((line) => /^\s*\|/.test(line)) && loose.join('').length < 200;
 }
 
-export function migrateArea(name, text, { isDir = () => false, extraFiles = [], extraKeywords = [], summary = '', tracked = new Set() } = {}) {
+export function migrateArea(name, text, { isDir = () => false, extraFiles = [], extraKeywords = [], summary = '', tracked = new Set(), origin = shortSpec } = {}) {
   const sections = splitSections(withoutComments(normalize(text)));
   const [head, ...rest] = sections;
   const field = (names) => {
     const start = head.lines.findIndex((line) => names.some((label) => isField(line, label)));
     if (start === -1) return [];
-    const items = fieldValue(head.lines[start]).split(',');
+    const items = [fieldValue(head.lines[start])];
     for (const line of head.lines.slice(start + 1)) {
       if (!/^\s+- /.test(line)) break;
       items.push(line.replace(/^\s+- /, ''));
     }
-    return items.map((item) => item.trim()).filter((item) => item && item !== '—');
+    return items.flatMap(splitItems).filter((item) => item !== '—');
   };
   const state = readBlocks(linesOf(rest, /^(?:Estado atual|Regras)/i));
-  const rules = toRules(state);
+  const rules = toRules(state, origin);
   const notes = /^(?:Decis|Gotchas|Armadilhas|Alternativas|Rejeitad)/i;
   const asIs = rest.filter((section) => section.title && notes.test(section.title) && !isList(section.lines));
   const lists = rest.filter((section) => !asIs.includes(section));
-  const decisions = toNotes(readBlocks(linesOf(lists, /^Decis/i)));
-  const traps = toNotes(readBlocks(linesOf(lists, /^(?:Gotchas|Armadilhas)/i)));
-  const rejected = toNotes(readBlocks(linesOf(lists, /^(?:Alternativas|Rejeitad)/i)));
+  const decisions = toNotes(readBlocks(linesOf(lists, /^Decis/i)), origin);
+  const traps = toNotes(readBlocks(linesOf(lists, /^(?:Gotchas|Armadilhas)/i)), origin);
+  const rejected = toNotes(readBlocks(linesOf(lists, /^(?:Alternativas|Rejeitad)/i)), origin);
 
   const prose = [];
   let heading = null;
@@ -285,14 +315,14 @@ export function migrateArea(name, text, { isDir = () => false, extraFiles = [], 
 
 // ───────────────────────────────────────────── o resto da memória
 
-/** Princípios da constituição, no formato "- P-1 — texto (origem, data)" ou em tópicos simples. */
+/** Princípios da constituição, no formato "- P-1 — texto (origem, data)" ou em tópicos simples. Quem disse e quando fica. */
 export function readPrinciples(text) {
   const used = new Set();
   return readBlocks(splitSections(withoutComments(normalize(text))).flatMap(({ lines }) => lines))
     .filter((block) => block.text && !NOTHING.test(block.text))
     .map(({ text: raw }) => {
-      const { label, rest } = splitLabel(raw.replace(/^P-\d+\s*(?:—|–|:|-)\s*/, '').replace(/\s*\([^()]*\d{4}-\d{2}-\d{2}[^()]*\)\.?$/, ''));
-      return { slug: freeSlug(used, label, rest), text: label ? `${label}: ${rest}` : rest };
+      const { label, rest } = splitLabel(raw.replace(/^P-\d+\s*(?:—|–|:|-)\s*/, ''));
+      return { slug: freeSlug(used, label, rest.replace(/\s*\([^()]*\d{4}-\d{2}-\d{2}[^()]*\)\.?$/, '')), text: label ? `${label}: ${rest}` : rest };
     });
 }
 
@@ -346,7 +376,7 @@ export function cleanEntry(text) {
 const SPEC_CONTROL = ['Ativada', 'Bloqueia', 'Branch', 'Commit final', 'Concluída', 'Criada', 'Criada em', 'Depende de', 'Keywords', 'Owner', 'Pausada em', 'Porte', 'Resumo', 'Status', 'Workspace'];
 
 /** SPEC planejada vira um pedido guardado: o conteúdo, sem os campos de controle da versão antiga. */
-export function futureText({ main, id = null, extras = [], depends = [], built = [], order = null, program = null, notes = '', open = false }) {
+export function futureText({ main, id = null, extras = [], depends = [], built = [], order = null, program = null, notes = '', open = false, kept = false }) {
   const sections = splitSections(withoutComments(normalize(main)));
   const head = sections[0].lines.join('\n');
   const field = (name) => fieldValue(sections[0].lines.find((line) => isField(line, name)) ?? '').trim();
@@ -364,7 +394,7 @@ export function futureText({ main, id = null, extras = [], depends = [], built =
   for (const { title: name, lines } of sections.slice(1)) {
     const body = lines
       .filter((line) => !/^- \[.\].*(?:Features tocadas|`(?:state|memory|journal|digest)\.md`)/.test(line))
-      .map((line) => line.replace(/\s*\|\s*(?:verify|evidence):.*$/, '').replace(/^- \[ \] /, '- '));
+      .map((line) => line.replace(/\s*\|\s*(?:verify|evidence):\s*(.*)$/, (_, how) => (/^`?<|^`{0,2}$/.test(how.trim()) ? '' : ` (como se conferia: ${how.trim()})`)).replace(/^- \[ \] /, '- '));
     if (body.every((line) => empty.test(line.trim()))) continue;
     parts.push(`## ${name}`, '', body.join('\n').trim(), '');
   }
@@ -380,17 +410,21 @@ export function futureText({ main, id = null, extras = [], depends = [], built =
     ...(own.length ? [own.map((line) => `- ${line.trim()}`).join('\n'), ''] : []),
     ...(prose ? [prose, ''] : []),
     ...(open ? [`Estava aberta em docs/active${field('Status') ? `, com status "${cut(field('Status'), 80)}"` : ''}.`, ''] : []),
+    ...(kept ? ['O journal e as provas da versão antiga estão na pasta de mesmo nome, ao lado desta demanda, e vão com ela para a pasta da SPEC quando abrir.', ''] : []),
     ...(paused ? [`Estava pausada${field('Branch') ? ` na branch ${bare(field('Branch'))}` : ''}: o que já foi feito está lá.`, ''] : []),
     ...parts,
     ...(id ? [`Id na versão antiga: ${id}`] : []),
   ].join('\n').trimEnd().concat('\n');
 }
 
+/** O journal da v4 já conta alguma coisa, ou é só o modelo que veio com a SPEC? */
+const hasHistory = (journal) => /^(?:## |- )\d{4}-\d{2}-\d{2}\b/m.test(withoutComments(journal));
+
 /** Itens que o usuário aceitou deixar incompletos, com a citação dele. */
-function readAccepted(id, main) {
+function readAccepted(origin, main) {
   return normalize(main).split('\n').flatMap((line) => {
     const match = /^- \[ \]\s*(.+?)\s*\[aceito-incompleto:?\s*([^\]]+)\]/i.exec(line);
-    return match ? [`- ${match[1].replace(/\s*\|\s*verify:.*$/, '')} (${SPEC.exec(id)[0]}): ${match[2].trim()}`] : [];
+    return match ? [`- ${match[1].replace(/\s*\|\s*verify:.*$/, '')} (${origin}): ${match[2].trim()}`] : [];
   });
 }
 
@@ -412,6 +446,8 @@ export function researchNotes({ memory = '', journal = '', state = '' }) {
     }
     if (filled(rest)) parts.push([...(title ? [`## ${title}`] : []), rest.join('\n').trim()].join('\n\n'));
   }
+  const stopped = withoutComments(normalize(journal)).split('\n').filter((line) => /^\*\*(?:Onde tô|Próximo passo|Última decisão|Bloqueio atual):\*\*\s*[^\s—<_]/.test(line)).map((line) => `- ${line}`);
+  if (stopped.length) parts.push(`### Onde parou\n\n${stopped.join('\n')}`);
   let keep = null;
   for (const line of withoutComments(normalize(journal)).split('\n')) {
     if (/^#{2,3} /.test(line)) {
@@ -452,6 +488,12 @@ const OLD_PIPELINE = {
   'agents/task-reviewer.md': '154c69b72dfe',
 };
 
+/** O workflow que a v4 e a v4.1 instalavam. Diferente disto, é do projeto. */
+const OLD_GATE = '6f2801ebd650';
+const GATE = '.github/workflows/docs-gate.yml';
+/** Comandos do specctl antigo que a v5 não tem, ou que nela pedem outras opções. */
+const OLD_COMMAND = /\bspecctl(?:\.mjs)?["'`]?[\s,]+["'`]?(?:self-test|audit|index|verify|stamp|digest|rollup|entrypoints|capsule|log|check|new|activate|archive|next|lint --strict)\b/;
+
 /** Que geração do SDD está aqui. A v2 não tem manifesto e se apresenta no título de docs/RULES.md; a v3 também instala scripts/lint-docs.sh. */
 export function oldVersion({ manifest = {}, rules = '', scripts = false }) {
   if (manifest.schema) return `v${manifest.template_revision ?? manifest.schema.replace(/^sdd-/, '')}`;
@@ -485,10 +527,13 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   const status = git('status', '--porcelain');
   if (status.status !== 0) throw new Error('a migração precisa de um repositório git, para poder ser conferida e desfeita');
   if (status.stdout.trim()) throw new Error('há mudanças não commitadas. Commite ou guarde antes: a migração precisa aparecer sozinha no git diff');
+  const conflicts = git('grep', '-lE', '^<{7,} ', '--', 'docs/*.md').stdout.split('\n').filter(Boolean);
+  if (conflicts.length) throw new Error(`há marca de conflito de merge em ${conflicts.join(', ')}. Resolva antes: no texto de uma SPEC em andamento, vale o da branch dela`);
   const open = list('docs/active').filter((item) => item.isDirectory() && SPEC_DIR.test(item.name) && (!done || isOldSpec(read(`docs/active/${item.name}/main.md`)))).map(({ name }) => name);
   if (open.length && !keepOpen && !done) throw new Error(`há ${plural(open.length, 'SPEC aberta', 'SPECs abertas')} nesta branch: ${open.join(', ')}. Feche com a versão antiga antes de migrar, ou rode com --guardar-abertas: cada uma vai para docs/future com o contrato e o que já foi anotado, e volta com "specctl abrir"`);
 
   const writes = new Map();
+  const moves = [];
   const removals = [];
   const notes = [];
   const total = { regras: 0, decisões: 0, armadilhas: 0, rejeitados: 0 };
@@ -515,14 +560,22 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   const places = new Map(everywhere.filter((file) => !done || (file.endsWith('/main.md') && !areaOf(file).endsWith('/main'))).map((file) => [areaOf(file), file]));
   const back = done ? everywhere.filter((file) => areaOf(file).endsWith('/main')) : [];
   if (back.length) notes.push(`${plural(back.length, 'área voltou', 'áreas voltaram')} no texto antigo, ao lado da reescrita: ${back.join(', ')}. O que a branch mudou nelas vira regra com o reescrever.mjs (preparar --ramo <branch>), que tira esses arquivos ao montar`);
+  // Muitas SPECs podem ter nascido no mesmo minuto: nesse caso a origem é citada pelo id inteiro.
+  const everyId = ['active', 'future', 'archive', 'discard'].flatMap((phase) => list(`docs/${phase}`)).filter((item) => item.isDirectory() && SPEC_DIR.test(item.name)).map((item) => item.name)
+    .concat(walk('docs/future').map((file) => /^Id na versão antiga: (\S+)$/m.exec(file.endsWith('.md') ? read(file) : '')?.[1]).filter(Boolean));
+  const origin = (cited) => {
+    const same = unique(everyId.filter((id) => shortSpec(id) === shortSpec(cited)));
+    const whole = same.find((id) => id === cited) ?? (same.length === 1 ? same[0] : null);
+    return whole && same.length > 1 && /^SPEC-\d{8}-\d{4}-[a-z0-9-]+$/.test(whole) ? whole : shortSpec(cited);
+  };
   const own = [];
   let retired = 0;
   let prose = 0;
   for (const [name, place] of places) {
     const text = read(place);
-    const extraFiles = architecture.map.filter(({ area, region }) => area === name && !text.includes(region)).map(({ region }) => toPath(region, isDir)).filter((file) => /[*?{]/.test(file) || exists(file));
+    const extraFiles = architecture.map.filter(({ area, region }) => area === name).flatMap(({ region }) => regionPaths(region, isDir, exists)).filter((file) => (file.endsWith('/**') ? exists(file.slice(0, -3)) : /[*?{]/.test(file) || exists(file)));
     const known = taxonomy.get(name) ?? {};
-    const area = migrateArea(name, text, { isDir, extraFiles, extraKeywords: known.keywords, summary: known.summary, tracked });
+    const area = migrateArea(name, text, { isDir, extraFiles, extraKeywords: known.keywords, summary: known.summary, tracked, origin });
     writes.set(place, area.text);
     for (const key of Object.keys(total)) total[key] += area.counts[key];
     retired += area.retired;
@@ -537,18 +590,29 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   else for (const { place, titles } of own) notes.push(`${place}: seções próprias mantidas: ${titles.join(', ')}`);
   if (retired) notes.push(`${plural(retired, 'decisão já substituída saiu', 'decisões já substituídas saíram')} das áreas; continuam no git`);
 
-  const principles = readPrinciples(read('docs/CONSTITUTION.md'));
-  if (principles.length || architecture.flows.length) {
+  // Se a constituição voltou numa branch antiga, só o que ela tem de novo entra: o resto já está na área, talvez reescrito.
+  const migrated = (file) => (done && manifest.migrado_de ? git('show', `${manifest.migrado_de}:${file}`).stdout ?? '' : '');
+  const oldPrinciples = new Set(readPrinciples(migrated('docs/CONSTITUTION.md')).map(({ text }) => text));
+  const oldFlows = new Set(readArchitecture(migrated('docs/ARCHITECTURE.md')).flows);
+  const principles = readPrinciples(read('docs/CONSTITUTION.md')).filter(({ text }) => !oldPrinciples.has(text));
+  const flows = architecture.flows.filter((flow) => !oldFlows.has(flow));
+  if (principles.length || flows.length) {
     const file = `docs/features/${PROJECT_AREA}.md`;
-    const base = writes.get(file) ?? `# Feature: ${PROJECT_AREA}\n\n**Keywords:** ${PROJECT_AREA}\n**Arquivos principais:**\n**Resumo:** O que vale no projeto inteiro.\n\n## Regras vigentes\n\n## Decisões arquiteturais ativas\n`;
+    const base = (writes.get(file) ?? read(file)) || `# Feature: ${PROJECT_AREA}\n\n**Keywords:** ${PROJECT_AREA}\n**Arquivos principais:**\n**Resumo:** O que vale no projeto inteiro.\n\n## Regras vigentes\n\n## Decisões arquiteturais ativas\n`;
     const sections = splitSections(base);
-    const add = (pattern, lines) => sections.find(({ title }) => title && pattern.test(title)).lines.push(...lines);
-    const used = new Set();
-    add(/^Regras/, principles.map((item) => entry(item.slug, item.text)));
-    add(/^Decis/, architecture.flows.map((flow) => entry(freeSlug(used, `fluxo ${flow}`), flow)));
+    const used = new Set([...base.matchAll(/^- \*\*([a-z0-9-]+)\*\*/gm)].map(([, slug]) => slug));
+    const add = (pattern, title, lines) => {
+      if (!lines.length) return;
+      if (!sections.some((section) => section.title && pattern.test(section.title))) sections.push({ title, lines: [] });
+      const section = sections.find((item) => item.title && pattern.test(item.title));
+      section.lines = [...section.lines.join('\n').trimEnd().split('\n'), ...lines, ''];
+    };
+    add(/^Regras/, 'Regras vigentes', principles.map((item) => entry(used.has(item.slug) ? freeSlug(used, item.slug) : (used.add(item.slug), item.slug), item.text)));
+    add(/^Decis/, 'Decisões arquiteturais ativas', flows.map((flow) => entry(freeSlug(used, `fluxo ${flow}`), flow)));
+    if (done) notes.push(`${file}: a branch trouxe ${[principles.length && plural(principles.length, 'princípio novo', 'princípios novos'), flows.length && plural(flows.length, 'fluxo novo', 'fluxos novos')].filter(Boolean).join(' e ')}. Se algum só reescreve o que já estava lá, deixe um`);
     writes.set(file, joinSections(sections));
     total.regras += principles.length;
-    total.decisões += architecture.flows.length;
+    total.decisões += flows.length;
   }
 
   // Backlog: cada SPEC planejada vira um pedido guardado, com a ordem e as dependências que já tinha.
@@ -558,11 +622,25 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   const taken = new Set(stored.map(([slug]) => slug));
   for (const [slug, id] of stored) if (id) slugOf.set(id, slug);
   const moved = new Map();
+  // Quem apontava para a constituição e para os mapas passa a apontar para onde o conteúdo foi.
+  if (exists(`docs/features/${PROJECT_AREA}.md`) || writes.has(`docs/features/${PROJECT_AREA}.md`)) moved.set('docs/CONSTITUTION.md', `docs/features/${PROJECT_AREA}.md`);
+  moved.set('docs/TAXONOMY.md', 'docs/INDEX.md');
+  if (!architecture.loose.length) moved.set('docs/ARCHITECTURE.md', 'docs/INDEX.md');
   for (const id of future) {
     const dir = `docs/${open.includes(id) ? 'active' : 'future'}/${id}`;
     if (slugOf.has(id)) notes.push(`docs/future/${slugOf.get(id)}.md: uma branch antiga mudou esta demanda no formato velho, e o texto dela entrou por cima. Confira no git diff se nada do que estava aqui se perdeu`);
     else slugOf.set(id, freeSlug(taken, id.replace(/^SPEC-\d{8}-\d{4}-?/, '').replace(/-/g, ' ') || id));
-    for (const place of [dir, ...['main', 'state', 'memory', 'journal', 'digest'].map((name) => `${dir}/${name}.md`)]) moved.set(place, `docs/future/${slugOf.get(id)}.md`);
+    const demand = `docs/future/${slugOf.get(id)}`;
+    for (const place of [dir, ...['main', 'state', 'memory', 'digest'].map((name) => `${dir}/${name}.md`)]) moved.set(place, `${demand}.md`);
+    moved.set(`${dir}/journal.md`, `${demand}.md`);
+    // O journal com história e as provas vão para a pasta da demanda. Texto solto na pasta da SPEC (PRD, desenho) entra na própria demanda.
+    for (const file of walk(dir)) {
+      const name = file.slice(dir.length + 1);
+      if (name === 'journal.md' ? !hasHistory(read(file)) : /(?:^|\/)\.gitkeep$/.test(name) || /^[^/]+\.md$/.test(name)) continue;
+      moves.push([file, `${demand}/${name}`]);
+      moved.set(file, `${demand}/${name}`);
+      for (let folder = path.posix.dirname(name); folder !== '.'; folder = path.posix.dirname(folder)) moved.set(`${dir}/${folder}`, `${demand}/${folder}`);
+    }
   }
   const archived = list('docs/archive').filter((item) => item.isDirectory() && SPEC_DIR.test(item.name)).map(({ name }) => name);
   /** A SPEC de que uma citação fala: pelo nome inteiro ou, se só ela tem aquela data e hora, pelo começo. */
@@ -617,21 +695,25 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   for (const id of future) {
     const dir = `docs/${open.includes(id) ? 'active' : 'future'}/${id}`;
     const main = read(`${dir}/main.md`);
+    // A demanda que já estava aqui sabe a ordem e as dependências que vieram do programa; a branch antiga, não.
+    const stored = done ? read(`docs/future/${slugOf.get(id)}.md`) : '';
+    const storedField = (name) => new RegExp(`^(?:- )?\\*\\*${name}:\\*\\* (.+)$`, 'm').exec(stored)?.[1] ?? '';
     const declared = /^\*\*Depende de(?::\*\*|\*\*:)(.*)$/m.exec(main)?.[1].match(new RegExp(SPEC_FULL, 'g')) ?? [];
     const cited = unique([...(depends.get(id) ?? []), ...declared]);
     const needs = unique(cited.map(specOf).filter(Boolean));
     const lost = cited.filter((other) => !specOf(other));
     if (lost.length) notes.push(`docs/future/${slugOf.get(id)}.md dependia de ${lost.join(', ')}, que não achei ou que mais de uma SPEC pode ser. Confira e complete o "Depende de"`);
-    const waits = needs.map((other) => slugOf.get(other)).filter(Boolean);
-    const built = needs.filter((other) => archived.includes(other));
-    const extras = walk(dir).filter((file) => file.endsWith('.md') && !/\/(?:main|journal|state|memory|digest)\.md$/.test(file)).map((file) => ({ name: file.slice(dir.length + 1), text: read(file) }));
-    const text = futureText({ main, id, extras, depends: waits, built, order: order.indexOf(id) + 1 || position.get(id) || null, program: programOf.get(id) ?? /^\*\*Programa(?::\*\*|\*\*:)\s*([a-z0-9][\w-]*)/m.exec(main)?.[1] ?? null, notes: researchNotes({ memory: read(`${dir}/memory.md`), journal: read(`${dir}/journal.md`), state: read(`${dir}/state.md`) }), open: open.includes(id) });
+    const before = storedField('Depende de').split(',').map((item) => item.trim()).filter(Boolean);
+    const waits = unique([...needs.map((other) => slugOf.get(other)).filter(Boolean), ...before]);
+    const built = unique([...needs.filter((other) => archived.includes(other)), ...storedField('Depende de SPEC já encerrada').split(',').map((item) => item.trim().replace('docs/archive/', '')).filter(Boolean)]);
+    const extras = walk(dir).filter((file) => file.endsWith('.md') && !/\/(?:main|journal|state|memory|digest)\.md$/.test(file) && !moved.has(file)).map((file) => ({ name: file.slice(dir.length + 1), text: read(file) }));
+    const text = futureText({ main, id, extras, depends: waits, built, order: order.indexOf(id) + 1 || position.get(id) || Number(storedField('Ordem')) || null, kept: moves.some(([file]) => file.startsWith(`${dir}/`)), program: programOf.get(id) ?? (storedField('Programa') || null) ?? /^\*\*Programa(?::\*\*|\*\*:)\s*([a-z0-9][\w-]*)/m.exec(main)?.[1] ?? null, notes: researchNotes({ memory: read(`${dir}/memory.md`), journal: read(`${dir}/journal.md`), state: read(`${dir}/state.md`) }), open: open.includes(id) });
     const place = `docs/future/${slugOf.get(id)}.md`;
     writes.set(place, rebase(elsewhere.has(id) ? `${text}\nEspera também, em outro repositório: ${elsewhere.get(id).join(', ')}.\n` : text, `${dir}/main.md`, place, moved, exists));
     removals.push(dir);
   }
   const seen = new Set(done && manifest.migrado_de ? git('ls-tree', '-d', '--name-only', manifest.migrado_de, 'docs/archive/').stdout.split('\n').map((dir) => path.posix.basename(dir)) : []);
-  const accepted = list('docs/archive').filter((item) => item.isDirectory() && SPEC_DIR.test(item.name) && !seen.has(item.name)).flatMap(({ name }) => readAccepted(name, read(`docs/archive/${name}/main.md`)));
+  const accepted = list('docs/archive').filter((item) => item.isDirectory() && SPEC_DIR.test(item.name) && !seen.has(item.name)).flatMap(({ name }) => readAccepted(origin(name), read(`docs/archive/${name}/main.md`)));
   const pending = 'docs/future/aceitos-incompletos.md';
   if (accepted.length && exists(pending)) writes.set(pending, `${unique([...read(pending).trimEnd().split('\n'), ...accepted]).join('\n')}\n`);
   else if (accepted.length) writes.set(pending, `Itens que o usuário aceitou deixar incompletos antes da v5. Confirme com ele quais ainda interessam antes de abrir uma SPEC.\n\n${accepted.join('\n')}\n`);
@@ -648,36 +730,41 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   const users = gone.length ? git('grep', '-lF', ...gone.flatMap((name) => ['-e', name]), '--', ':!docs', ...gone.map((name) => `:!scripts/${name}`), ':!CLAUDE.md', ':!AGENTS.md').stdout.split('\n').filter(Boolean) : [];
   if (users.length) notes.push(`${gone.join(', ')} saíram de scripts/, e ainda são citados em: ${users.join(', ')}. No lugar deles, a v5 usa "node scripts/specctl.mjs lint"`);
 
-  removals.push(...OLD_FILES.filter(exists), ...OLD_RULES.map((name) => `docs/rules/${name}.md`).filter(exists), ...(exists('docs/programs') && walk('docs/programs').every((file) => file.endsWith('/.gitkeep')) ? ['docs/programs'] : []));
+  removals.push(...OLD_FILES.filter(exists), ...OLD_RULES.map((name) => `docs/rules/${name}.md`).filter(exists));
   // O aviso de uma SPEC que está em outra branch continua valendo na v5; os outros descrevem o que já acabou ou está aqui.
   // Na v4 a pasta dela seguia em docs/future da principal até o merge: estar lá não quer dizer que está parada.
   if (exists('docs/claims')) {
     const here = (id) => ['active', 'archive', 'discard'].some((phase) => exists(`docs/${phase}/${id}`));
-    const [flying, over] = [true, false].map((keep) => fs.readdirSync(at('docs/claims')).filter((name) => (/^SPEC-.*\.md$/.test(name) && !here(name.slice(0, -3))) === keep));
-    removals.push(...(flying.length ? over.map((name) => `docs/claims/${name}`) : ['docs/claims']));
+    const claimed = fs.readdirSync(at('docs/claims')).filter((name) => /^SPEC-.*\.md$/.test(name));
+    const flying = claimed.filter((name) => !here(name.slice(0, -3)));
+    removals.push(...claimed.filter((name) => !flying.includes(name)).map((name) => `docs/claims/${name}`));
     if (flying.length) notes.push(`em desenvolvimento em outra branch, com o aviso mantido em docs/claims: ${flying.map((name) => name.slice(0, -3)).join(', ')}. Alguma já parou? Apague o aviso dela, e a demanda volta a ficar livre`);
   }
   if (exists('docs/ARCHITECTURE.md')) {
-    if (architecture.loose.length) notes.push('docs/ARCHITECTURE.md ficou: além do mapa, tem texto seu. O mapa já foi para as áreas');
-    else removals.push('docs/ARCHITECTURE.md');
+    if (!architecture.loose.length) removals.push('docs/ARCHITECTURE.md');
+    else if (!done) notes.push('docs/ARCHITECTURE.md ficou: além do mapa, tem texto seu. O mapa já foi para as áreas');
   }
   const ownRules = walk('docs/rules').filter((file) => !removals.includes(file));
-  if (ownRules.length) notes.push(`regras de processo que não eram do kit ficaram: ${ownRules.join(', ')}. O que valer para o projeto, leve para docs/features/${PROJECT_AREA}.md`);
-  removals.push(...walk('docs').filter((file) => file.endsWith('/.gitkeep') && !removals.some((dir) => file.startsWith(`${dir}/`))));
+  if (ownRules.length && !done) notes.push(`regras de processo que não eram do kit ficaram: ${ownRules.join(', ')}. O que valer para o projeto, leve para docs/features/${PROJECT_AREA}.md`);
   if (/specctl/.test(read('.claude/commands/spec.md'))) removals.push('.claude/commands/spec.md');
+  const stayed = [];
   const digest = (file) => crypto.createHash('sha256').update(read(file)).digest('hex').slice(0, 12);
-  for (const unit of unique(Object.keys(OLD_PIPELINE).map((file) => (file.startsWith('skills/') ? file.split('/').slice(0, 2).join('/') : file)))) {
-    const place = `.claude/${unit}`;
+  const units = unique(Object.keys(OLD_PIPELINE).map((file) => (file.startsWith('skills/') ? file.split('/').slice(0, 2).join('/') : file)));
+  for (const [home, unit] of ['.claude', '.agents', '.kiro'].flatMap((folder) => units.map((name) => [folder, name]))) {
+    const place = `${home}/${unit}`;
     if (!exists(place)) continue;
     const files = isDir(place) ? walk(place).filter((file) => !file.endsWith('/.gitkeep')) : [place];
-    if (files.every((file) => OLD_PIPELINE[file.slice('.claude/'.length)] === digest(file))) removals.push(place);
-    else notes.push(`${place} ficou, porque não é igual ao que a v4.1 instalava. A v5 não usa; apague se não quiser mais`);
+    if (files.every((file) => OLD_PIPELINE[file.slice(home.length + 1)] === digest(file))) removals.push(place);
+    else stayed.push(place);
   }
 
-  // Quem apontava para a pasta de uma SPEC planejada passa a apontar para a demanda guardada.
-  if (moved.size) {
+  if (stayed.length && !done) notes.push(`${stayed.join(', ')} ${stayed.length === 1 ? 'ficou, porque não é igual' : 'ficaram, porque não são iguais'} ao que a v4.1 instalava. A v5 não usa; apague se não quiser mais`);
+  if (accepted.length) moved.set('docs/DEFERRED.md', pending);
+
+  // Quem apontava para a pasta de uma SPEC planejada, ou para um arquivo que saiu, passa a apontar para onde o conteúdo está.
+  {
     const OLD_PATH = /docs\/(?:future|active)\/(SPEC-\d{8}-\d{4}[\w-]*)(?:\/(?:main|state|memory|journal|digest)\.md|\/)?/g;
-    const citing = git('grep', '-lE', '(future|active)/SPEC-[0-9]{8}-[0-9]{4}|\\]\\((\\.\\./)+SPEC-[0-9]{8}').stdout.split('\n').filter((file) => file && ![...removals].some((item) => file === item || file.startsWith(`${item}/`)));
+    const citing = git('grep', '-lE', '(future|active)/SPEC-[0-9]{8}-[0-9]{4}|\\]\\((\\.\\./)+SPEC-[0-9]{8}|\\]\\([^)]*(CONSTITUTION|TAXONOMY|ARCHITECTURE|DEFERRED)\\.md').stdout.split('\n').filter((file) => file && ![...removals].some((item) => file === item || file.startsWith(`${item}/`)));
     const places = unique([...citing.filter((file) => file.endsWith('.md')), ...[...writes.keys()].filter((file) => file.endsWith('.md'))]);
     let fixed = 0;
     for (const file of places) {
@@ -687,27 +774,63 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
       writes.set(file, after);
       fixed++;
     }
-    if (fixed) notes.push(`${plural(fixed, 'arquivo apontava', 'arquivos apontavam')} para pastas de SPEC planejada: os links agora levam a docs/future/<nome>.md`);
-    const code = citing.filter((file) => !file.endsWith('.md'));
+    if (fixed) notes.push(`${plural(fixed, 'arquivo apontava', 'arquivos apontavam')} para SPEC planejada ou documento que mudou de lugar: os links agora levam a docs/future/<nome>.md e à área que ficou com o conteúdo`);
+    for (const [from, to] of moves.filter(([file]) => file.endsWith('.md'))) {
+      const text = read(from);
+      const after = rebase(text, from, to, moved, exists);
+      if (after !== text) writes.set(to, after);
+    }
+    // Prova guardada em docs é registro do que rodou: não se mexe nem se aponta.
+    const code = done ? [] : citing.filter((file) => !file.endsWith('.md') && !file.startsWith('docs/'));
     if (code.length) notes.push(`o caminho antigo de SPEC planejada ainda aparece fora de documentação: ${code.join(', ')}. Acerte o que for lido por programa ou por pessoa; fixture de teste e histórico ficam`);
   }
 
   const old = manifest.commands ?? {};
   const commands = Object.fromEntries(Object.entries({ suite: old.test, tipos: old.typecheck, lint: old.lint }).filter(([, value]) => value));
   if (old.e2e) notes.push(`a v4 tinha um comando e2e separado: \`${old.e2e}\`. Se ele deve rodar em todo fechamento, junte à suíte em docs/.spec-system.json`);
-  const hasOpenSpec = (ref) => git('ls-tree', '-d', '--name-only', ref, 'docs/active/').stdout.split('\n').some((dir) => SPEC_DIR.test(path.posix.basename(dir)));
-  const refs = git('for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes').stdout.split('\n').filter((ref) => ref && !ref.endsWith('/HEAD'));
+  // Só interessa a branch com commit que ainda não está aqui e com SPEC que aqui não encerrou.
+  const over = new Set([...archived, ...discarded]);
+  const hasOpenSpec = (ref) => git('ls-tree', '-d', '--name-only', ref, 'docs/active/').stdout.split('\n').map((dir) => path.posix.basename(dir)).some((name) => SPEC_DIR.test(name) && !over.has(name));
+  const refs = git('for-each-ref', '--format=%(refname)', '--no-merged=HEAD', 'refs/heads', 'refs/remotes').stdout.split('\n').filter((ref) => ref && !ref.endsWith('/HEAD'));
   const here = git('symbolic-ref', '-q', '--short', 'HEAD').stdout.trim();
   const busy = unique(refs.filter(hasOpenSpec).map((ref) => ref.replace(/^refs\/(?:heads|remotes\/[^/]+)\//, ''))).filter((name) => name !== here);
   if (busy.length && !done) notes.push(`há SPEC em andamento em outras branches: ${busy.join(', ')}. Feche cada uma com a versão antiga antes de trazer esta migração para elas; ou traga a migração e rode lá "migrar.mjs --restos" e "reescrever.mjs preparar --ramo <branch>"`);
 
+  const gateText = read(GATE);
+  const keepGate = Boolean(gateText) && digest(GATE) !== OLD_GATE;
+  if (keepGate && !done) {
+    const wrong = gateText.split('\n').flatMap((line, index) => (!/^\s*#/.test(line) && OLD_COMMAND.test(line) ? [index + 1] : []));
+    notes.push(`${GATE} ficou, porque foi ajustado pelo projeto.${wrong.length ? ` ${wrong.length === 1 ? 'A linha' : 'As linhas'} ${wrong.join(', ')} ${wrong.length === 1 ? 'chama' : 'chamam'} o que a v5 não tem.` : ''} O passo que a v5 usa no PR, com BASE igual a github.event.pull_request.base.sha: node scripts/specctl.mjs lint --ci --base "$BASE"`);
+  }
+  // Hook que passa por um script do projeto e chega ao specctl antigo: o comando que ele pede não existe mais.
+  const wrappers = new Set(done ? [] : git('grep', '-lF', 'specctl', '--', '*.mjs', '*.cjs', '*.js', '*.ts', '*.sh', '*.ps1', '*.py', ':!docs').stdout.split('\n').filter((file) => file && file !== 'scripts/specctl.mjs').map((file) => path.posix.basename(file)));
+  const hookAntigo = (hook) => [...hookText(hook).matchAll(/[\w.-]+\.(?:[cm]?js|ts|sh|ps1|py)\b/g)].some(([name]) => wrappers.has(name));
+  for (const file of ['.claude/settings.json', '.codex/hooks.json']) {
+    let hooks = {};
+    try {
+      hooks = JSON.parse(read(file) || '{}').hooks ?? {};
+    } catch {
+      continue; // quem recusa o arquivo inválido é o instalador
+    }
+    const through = Object.entries(hooks).flatMap(([event, entries]) => (Array.isArray(entries) ? entries : []).flatMap((item) => item.hooks ?? []).filter(hookAntigo).map(() => event));
+    if (through.length) notes.push(`${file}: ${plural(through.length, 'hook saiu', 'hooks saíram')}, porque ${through.length === 1 ? 'chegava' : 'chegavam'} ao specctl antigo por um script do projeto (${unique(through).join(', ')}). Os da v5 entraram no lugar. Se algum fazia outra coisa, está em git show HEAD:${file}`);
+  }
+  // Script, teste e CI do projeto que dependem do manifesto ou de comando antigo quebram calados.
+  const mine = /^(?:docs\/|scripts\/specctl\.mjs$|CLAUDE\.md$|AGENTS\.md$|\.claude\/settings\.json$|\.codex\/hooks\.json$)/;
+  const users5 = done ? [] : git('grep', '-lE', '\\.spec-system\\.json|specctl').stdout.split('\n').filter((file) => file && !mine.test(file) && file !== GATE && !/^\.(?:claude|agents)\/skills\/spec\//.test(file) && !stayed.some((item) => file === item || file.startsWith(`${item}/`)) && !removals.some((item) => file === item || file.startsWith(`${item}/`)));
+  if (users5.length) notes.push(`leem docs/.spec-system.json ou chamam o specctl, e a v5 mudou os dois: ${users5.join(', ')}. No manifesto, commands virou comandos (test é suite, typecheck é tipos) e protected_branches virou ramos_protegidos; os comandos de agora estão em "node scripts/specctl.mjs help". Acerte antes de commitar`);
+
   const manifestAfter = done ? null : { schema: 'sdd-5', comandos: commands, migrado_de: git('rev-parse', 'HEAD').stdout.trim(), ...(manifest.protected_branches ? { ramos_protegidos: manifest.protected_branches } : {}) };
-  return { version, writes, removals: unique(removals), notes, total, prose, areas: places.size, future: future.length, principles: principles.length, manifest: manifestAfter };
+  return { version, writes, moves, keepGate, hookAntigo, removals: unique(removals), notes, total, prose, areas: places.size, future: future.length, principles: principles.length, manifest: manifestAfter };
 }
 
 export function migrate(root, { dry = false, keepOpen = false, leftovers = false } = {}) {
   const plan = planMigration(root, { keepOpen, leftovers });
   if (dry) return plan;
+  for (const [from, to] of plan.moves) {
+    fs.mkdirSync(path.dirname(path.join(root, to)), { recursive: true });
+    fs.renameSync(path.join(root, from), path.join(root, to));
+  }
   for (const item of plan.removals) {
     fs.rmSync(path.join(root, item), { recursive: true, force: true });
     const parent = path.join(root, path.dirname(item));
@@ -719,8 +842,11 @@ export function migrate(root, { dry = false, keepOpen = false, leftovers = false
   }
   if (plan.manifest) fs.writeFileSync(path.join(root, 'docs/.spec-system.json'), `${JSON.stringify(plan.manifest, null, 2)}\n`);
   // O workflow da v4 também chama "specctl.mjs lint", mas com opções e comandos que a v5 não tem.
-  return { ...plan, installed: install(root, { trocarCi: Boolean(plan.manifest) }) };
+  return { ...plan, installed: install(root, { trocarCi: Boolean(plan.manifest) && !plan.keepGate, manterCi: plan.keepGate, hookAntigo: plan.hookAntigo }) };
 }
+
+/** O que se perde com cada comando em branco. */
+const EMPTY = { suite: 'sem ela nenhuma SPEC fecha', rapida: 'os testes sem os lentos; sem ela, o meio do trabalho roda a suíte', arquivo: 'para rodar só os testes afetados, com {arquivos}, {pastas}, {nomes} ou {cargo}', tipos: 'verificação de tipos', lint: 'lint' };
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
@@ -734,9 +860,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       ...(plan.principles ? [`  constituição: ${plural(plan.principles, 'princípio', 'princípios')} em docs/features/${PROJECT_AREA}.md, que entra em toda leitura`] : []),
       ...(plan.future ? [`  ${plural(plan.future, 'SPEC planejada', 'SPECs planejadas')} em docs/future`] : []),
       `  saíram: ${plan.removals.filter((item) => !item.endsWith('/.gitkeep') && !/^docs\/(?:future|active)\/SPEC-/.test(item)).join(', ') || 'nada além das pastas das SPECs planejadas'}`,
-      '  em docs/archive e docs/discard, só link para SPEC planejada mudou',
+      ...(plan.moves.length ? [`  journal e provas de SPEC que não terminou: ${plural(plan.moves.length, 'arquivo', 'arquivos')} em ${unique(plan.moves.map(([, to]) => `${to.split('/').slice(0, 3).join('/')}/`)).join(', ')}`] : []),
+      '  em docs/archive e docs/discard, só mudou link para o que saiu do lugar',
       ...(plan.notes.length ? ['', 'confira:', ...plan.notes.map((note) => `  - ${note}`)] : []),
-      ...(plan.installed ? ['', 'comandos:', ...Object.entries(plan.installed.manifest.comandos).map(([name, value]) => `  ${name}: ${value || '(vazio)'}`), '', plan.installed.lint, '', 'nada foi commitado: confira com git status e git diff. Para voltar atrás: git stash -u'] : []),
+      ...(plan.installed ? ['', 'comandos:', ...Object.entries(plan.installed.manifest.comandos).map(([name, value]) => `  ${name}: ${value || `(vazio: ${EMPTY[name] ?? name})`}`), `  tempo_limite_min: ${plan.installed.manifest.tempo_limite_min}. Se a suíte inteira demora mais que isso, aumente em docs/.spec-system.json`, '', plan.installed.lint, '', 'nada foi commitado: confira com git status e git diff. Para voltar atrás: git stash -u'] : []),
     ].join('\n'));
   } catch (error) {
     console.error(error.message);
