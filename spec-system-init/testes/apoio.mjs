@@ -10,15 +10,16 @@ import { install } from '../scripts/instalar.mjs';
 
 export const KIT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+/** `input: null` abre o comando com a entrada em /dev/null, como faz o shell de um agente. */
 export function run(command, args, { cwd, input, env } = {}) {
   return new Promise((resolve) => {
-    const child = spawn(command, args, { cwd, windowsHide: true, env: { ...process.env, NODE_TEST_CONTEXT: undefined, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { cwd, windowsHide: true, env: { ...process.env, NODE_TEST_CONTEXT: undefined, ...env }, stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     let out = '';
     child.stdout.on('data', (chunk) => (out += chunk));
     child.stderr.on('data', (chunk) => (out += chunk));
     child.on('close', (code) => resolve({ code, out: out.replace(/\r\n/g, '\n') }));
-    child.stdin.on('error', () => {});
-    child.stdin.end(input ?? '');
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(input ?? '');
   });
 }
 

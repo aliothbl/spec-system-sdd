@@ -1716,7 +1716,8 @@ function readInput(explicit) {
     if (!explicit && process.stdin.isTTY) return resolve('');
     const chunks = [];
     const done = () => {
-      process.stdin.destroy();
+      // Fechar uma entrada que já terminou (/dev/null, arquivo) derruba o Node 24 e o 26 no próximo processo filho
+      if (!process.stdin.readableEnded) process.stdin.destroy();
       resolve(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim());
     };
     const timer = explicit ? null : setTimeout(done, 250);
