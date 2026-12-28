@@ -1,3716 +1,3772 @@
 #!/usr/bin/env node
 /**
- * specctl.mjs — CLI única do sistema SPEC (SDD v4)
- * Versão: 4.1.0 · schema: sdd-4.0 · Node >= 18 · zero dependências · Windows/macOS/Linux
+ * specctl: a ferramenta do SDD v5. Node >= 18, sem dependências.
  *
- * Mapa de comandos:
- *   init [--force]                      cria estrutura docs/, manifesto e .gitignore
- *   new <slug> [--future] [--porte P|M|G] [--owner @x] [--features a,b] [--program p] [--workspace w]
- *                                       (em main/master só --future — SPEC ativa exige branch de feature, R.2)
- *   activate <id> [--branch b]          future/ -> active/ (claim + [ativação])
- *   pause <id> --motivo "..."           active/ -> future/ (Status: paused)
- *   resume <id>                         future/ -> active/ (recria claim)
- *   reopen <id> --motivo "..."          archive/ -> active/ (correção R.6.2: fechamento indevido; discard não reabre)
- *   archive <id>                        valida fechamento e move p/ archive/
- *   discard <id> --motivo "..."         exige justificativa; digest gerado automático; move p/ discard/
- *   lint [--strict] [--target-main]     validações da §8 (erro -> exit 1)
- *   audit [--pr --base <sha>] [--deps] [--main-gate]
- *   index                               regenera INDEX.md + ARCHIVE-INDEX.md + PROGRAMS.md + DEFERRED.md (determinístico)
- *   next [--program <slug>]             próximo trabalho: programas (DAG) + roadmap + backlog não-priorizado
- *   brief [--compact] [--agent <id>]    contexto de SessionStart (stdout); --agent = bundle 1-call p/ subagente
- *   capsule                             cápsula <=800 bytes (UserPromptSubmit)
- *   stamp                               NOW · commit · branch
- *   verify <id> [--all]                 roda `verify:` dos critérios e grava evidência
- *   log <id> <tipo> "título" [--stdin|--body-file <f>]
- *                                       scribe: appenda entrada no ## LOG (rodapé git automático — B1+)
- *   check <id> <n> [--evidence "..."]   estampa critério n (1-based, SEM verify:) com NOW + commit
- *   digest <id> [--stdin|--file <f>] [--fix]
- *                                       gera/valida digest.md ≤2.000B (LF, comentários HTML descontados)
- *   rollup <area>                       MANUAL/opcional: enxuga o auto-load N1 movendo blocos antigos p/ <area>.history.md (alvo 8.000B; não é lintado nem bloqueia)
- *   escalate <id> <M|G>                 Porte one-way (P→M→G) + [nota] no LOG
- *   deescalate <id> <P|M> --cita "..."  rebaixa Porte SÓ com citação literal do usuário
- *   close <id> [--dry]                  fechamento transacional: stage→validate-ALL→apply
- *   guard-read                          HOOK PreToolUse(Read|Grep|Glob) — deny = exit 2 + stderr
- *   guard-write                         HOOK PreToolUse(Write|Edit) — secret-scan pré-write + deny = exit 2 + stderr
- *   stamp-check                         HOOK PostToolUse — {{NOW}}, timestamps ±24h, secret-scan (2ª linha)
- *   session-close                       HOOK Stop — código editado sem journal atualizado
- *   adopt-workspace <id>                snapshot do workspace externo -> pasta da SPEC
- *   entrypoints                         regenera CLAUDE.md/AGENTS.md (bloco projeto preservado)
- *   self-test                           fixtures em diretório temporário (PASS/FAIL por caso)
+ * Veio trabalhar no projeto? Não leia este arquivo: são dezenas de milhares de tokens que não ajudam
+ * na sua tarefa. Cada saída diz o próximo passo, e "node scripts/specctl.mjs ajuda <comando>" traz o
+ * formato e tudo o que o comando confere.
  *
- * Exit codes: 0 ok · 1 erro/bloqueio · 2 APENAS hooks (deny).
+ * Os MDs de docs/ são a fonte da verdade do projeto. Esta ferramenta entrega a leitura certa em
+ * cada etapa, confere o contrato, roda os testes e é a única que grava estado.
  */
-
-import fs from 'node:fs';
-import path from 'node:path';
-import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawnSync, execSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-const VERSION = '4.1.1';
-const SCHEMA = 'sdd-4.0';
-const SPEC_RE = /^SPEC-\d{8}-\d{4}-[a-z0-9][a-z0-9-]*$/;
-const SPEC_REF_RE = /\bSPEC-\d{8}-\d{4}(?:-[a-z0-9][a-z0-9-]*)?\b/g;
-const PHASES = ['active', 'future', 'archive', 'discard'];
-const STATUS_ENUM = ['draft', 'active', 'paused', 'done', 'discarded'];
-const PHASE_STATUS = { active: ['active'], future: ['draft', 'paused'], archive: ['done'], discard: ['discarded'] };
-const LOG_TYPES = ['ativação', 'descoberta', 'decisão', 'tentativa', 'blocker', 'unblock', 'refactor', 'nota', 'conclusão'];
-// C2 — bloco JIT ESTÁVEL (sem NOW, ≤900B): impresso SÓ por new/activate (close --dry tem o checklist);
-// PROIBIDO adicionar output a guard-*/stamp-check — silêncio em sucesso.
-const JIT_FACTS = [
-  '— fatos do sistema —',
-  `tipos de LOG: ${LOG_TYPES.join(' | ')}`,
-  'entradas de LOG: node scripts/specctl.mjs log <id> <tipo> "título" [--stdin|--body-file <f>] — nunca Edit direto no ## LOG',
-  'critérios: node scripts/specctl.mjs check <id> <n> (porte P) · node scripts/specctl.mjs verify <id> (M/G)',
-  'fechar: node scripts/specctl.mjs close <id> --dry primeiro',
-  'digest/bytes: a ferramenta mede — nunca conte',
-].join('\n');
-// C1 — nota auto-doc do stub de digest (strippada pelos injetores, DESCONTADA do budget via digestMeasure)
-const DIGEST_STUB_NOTE = '<!-- ≤2000 bytes LF; a ferramenta mede -->';
-// Placeholders do template do SNAPSHOT — presença numa SPEC sendo fechada = SNAPSHOT não atualizado (bug do bench porte-P).
-const SNAP_PLACEHOLDER = /início — nada feito ainda|<primeiro passo concreto>|<primeiro passo>|<fase>|<última decisão>/;
-const TS_RE = /\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}\b/;
-const GERADO_MARK = '> GERADO — specctl index — NÃO EDITAR';
-const PROJ_INI = '<!-- projeto:início -->';
-const PROJ_FIM = '<!-- projeto:fim -->';
+export const VERSION = '5.0.0';
+const SCHEMA = 'sdd-5';
+const SELF = fileURLToPath(import.meta.url);
+const TOOL = 'node scripts/specctl.mjs';
+const MANIFEST = 'docs/.spec-system.json';
 
-const SECRET_PATTERNS = [
-  ['aws-access-key', /\bAKIA[0-9A-Z]{16}\b/],
-  ['github-token', /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/],
-  ['jwt', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/],
-  ['connection-string', /\b[a-zA-Z][a-zA-Z0-9+.-]{1,24}:\/\/[^\s:@/]{1,64}:[^\s@/]{1,128}@[^\s]{1,256}/],
-  ['private-key', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
+const SLUG = '[a-z0-9]+(?:-[a-z0-9]+)*';
+const KEY = `(?:${SLUG}/)+${SLUG}`;
+const SPEC_ID = /SPEC-\d{8}-\d{4}-[a-z0-9-]+/;
+const ACTIONS = ['nova', 'muda', 'vale', 'remove', 'entrega'];
+const CONTRACT_LINE = new RegExp(`^(?:- \\[( |x|X)\\] )?(${ACTIONS.join('|')}) ((?:${SLUG}/)*${SLUG}): +(.+)$`);
+const MEMORY_LINE = new RegExp(`^- ((?:${SLUG}/)*${SLUG}) (decisão|decisao|armadilha|rejeitado|arquivos|palavras|resumo)(?: (${SLUG}))?: +(.+)$`);
+const TASK_LINE = /^- T(\d+)\s+(.+)$/;
+
+const SECTIONS = {
+  rules: { title: 'Regras vigentes', match: /^Regras/i },
+  decisions: { title: 'Decisões arquiteturais ativas', match: /^Decis/i },
+  traps: { title: 'Gotchas', match: /^(Gotchas|Armadilhas)/i },
+  rejected: { title: 'Alternativas consideradas e rejeitadas', match: /^(Alternativas|Rejeitad)/i },
+};
+const MEMORY_SECTION = { decisão: 'decisions', decisao: 'decisions', armadilha: 'traps', rejeitado: 'rejected' };
+
+// ───────────────────────────────────────────── base
+
+/** Parada esperada: a mensagem vai para quem chamou, sem pilha de erro. */
+class Stop extends Error {}
+const fail = (message) => {
+  throw new Stop(message);
+};
+// Quem lê pode fechar a saída antes do fim (`| head`): o comando já fez o que tinha de fazer.
+process.stdout.on('error', (error) => {
+  if (error.code !== 'EPIPE') throw error;
+});
+const say = (...lines) => lines.flat().length && process.stdout.write(`${lines.flat().join('\n')}\n`);
+const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
+const unique = (list) => [...new Set(list)];
+const sha = (text) => crypto.createHash('sha256').update(text).digest('hex').slice(0, 12);
+const plain = (text) => text.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+const seconds = (ms) => `${(ms / 1000).toFixed(1).replace('.', ',')} s`;
+const oneLine = (text, max = 160) => {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+};
+const splitList = (text) => (text ?? '').split(',').map((item) => item.replace(/`/g, '').trim()).filter(Boolean);
+
+function now(date = new Date()) {
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function findRoot(from = process.cwd()) {
+  for (let dir = path.resolve(from); ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, MANIFEST))) return dir;
+    if (dir === path.dirname(dir)) return null;
+  }
+}
+
+let root = findRoot();
+/** Caminho como vai para o texto: com barras normais ele funciona em qualquer terminal, inclusive no bash do Windows. */
+const shown = (file) => file.replace(/\\/g, '/');
+const at = (...parts) => path.join(root, ...parts);
+const exists = (file) => fs.existsSync(at(file));
+const read = (file) => (exists(file) ? fs.readFileSync(at(file), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n') : '');
+const readJson = (file, fallback) => {
+  try {
+    return JSON.parse(read(file));
+  } catch {
+    return fallback;
+  }
+};
+
+/** Grava por troca de arquivo, para nunca deixar um MD pela metade, e mantém o fim de linha que ele já usava. */
+function write(file, text) {
+  const target = at(file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const crlf = typeof text === 'string' && fs.existsSync(target) && fs.readFileSync(target, 'utf8').includes('\r\n');
+  const temporary = `${target}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, crlf ? text.replace(/\n/g, '\r\n') : text);
+  try {
+    retry(() => fs.renameSync(temporary, target));
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+const writeJson = (file, value) => write(file, `${JSON.stringify(value, null, 2)}\n`);
+
+/** No Windows, antivírus e editores seguram arquivos por instantes. */
+function retry(action, attempts = 8) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return action();
+    } catch (error) {
+      if (attempt >= attempts || !['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY'].includes(error.code)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40 * attempt);
+    }
+  }
+}
+
+function git(args, { input, soft = false } = {}) {
+  const result = spawnSync('git', args, { cwd: root, input, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024 });
+  if (result.error) fail(`git não executou: ${result.error.message}`);
+  if (result.status !== 0 && !soft) fail(`git ${args[0]} falhou: ${(result.stderr || result.stdout).trim()}`);
+  return { ok: result.status === 0, out: result.stdout ?? '', err: result.stderr ?? '' };
+}
+const gitText = (args) => {
+  const result = git(args, { soft: true });
+  return result.ok ? result.out.trim() : '';
+};
+/** Lista separada por NUL: nomes com espaço ou acento chegam intactos. O -z vem antes de um eventual "--". */
+const gitList = ([command, ...args]) => git([command, '-z', ...args]).out.split('\0').filter(Boolean);
+/** Raiz do repositório e pasta .git deste checkout, inclusive em worktree. Do disco: cada processo git custa dezenas de ms no Windows. */
+const repository = (() => {
+  let found;
+  return () => {
+    for (let dir = root; !found; dir = path.dirname(dir)) {
+      const candidate = path.join(dir, '.git');
+      if (fs.existsSync(candidate)) found = { top: dir, dir: fs.statSync(candidate).isDirectory() ? candidate : path.resolve(dir, fs.readFileSync(candidate, 'utf8').replace(/^gitdir:\s*/, '').trim()) };
+      else if (dir === path.dirname(dir)) return null;
+    }
+    return found;
+  };
+})();
+const gitDir = () => repository()?.dir ?? null;
+/** Guarda, fora do versionamento, pedidos do usuário, logs e suítes já aprovadas. */
+const privateFile = (name) => path.join(gitDir() ?? path.join(root, '.git'), 'sdd', name);
+const currentBranch = () => /^ref: refs\/heads\/(.+)$/m.exec(fs.readFileSync(path.join(gitDir(), 'HEAD'), 'utf8'))?.[1].trim() ?? '';
+const headCommit = () => gitText(['rev-parse', '-q', '--verify', 'HEAD']);
+
+function manifest() {
+  const value = readJson(MANIFEST, {});
+  return {
+    comandos: {},
+    provas: [],
+    ramos_protegidos: ['main', 'master'],
+    aprovacao: 'autonoma',
+    commit: 'automatico',
+    commit_rodape: [],
+    segredos_ignorar: [],
+    tempo_limite_min: 20,
+    ...value,
+  };
+}
+
+function globToRegex(glob) {
+  const source = glob
+    .replace(/[.+^$()|[\]\\]/g, '\\$&')
+    .replace(/\{([^}]+)\}/g, (_, options) => `(?:${options.split(',').join('|')})`)
+    .replace(/\*\*\/|\*\*|\*|\?/g, (token) => ({ '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' })[token]);
+  return new RegExp(`^${source}$`);
+}
+const matcher = (globs) => {
+  const list = globs.map(globToRegex);
+  return (file) => list.some((regex) => regex.test(file));
+};
+/** Documentação e a própria ferramenta: mudam sem invalidar a suíte e não contam como código da SPEC. */
+const isDocs = (file) => /^(?:docs|\.claude|\.codex|\.agents)\//.test(file) || ['CLAUDE.md', 'AGENTS.md', 'scripts/specctl.mjs', '.github/workflows/docs-gate.yml'].includes(file);
+const isTest = (() => {
+  let match;
+  return (file) => (match ??= matcher(manifest().provas))(file) && !isDocs(file);
+})();
+/** Em Rust o teste mora no fim do próprio arquivo de código: de `#[cfg(test)]` em diante é teste. Devolve a linha em que ele começa. */
+const testsStart = (file) => {
+  if (!file.endsWith('.rs') || isTest(file) || !exists(file)) return Infinity;
+  return read(file).split('\n').findIndex((line) => /^\s*#\[cfg\(test\)\]/.test(line)) + 1 || Infinity;
+};
+
+// ───────────────────────────────────────────── MDs: áreas (memória viva)
+
+/** Divide um MD em cabeçalho e seções `## `, sem se confundir com blocos de código. */
+export function splitSections(text) {
+  const sections = [{ title: null, lines: [] }];
+  let fenced = false;
+  for (const line of text.split('\n')) {
+    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+    const heading = !fenced && /^## (.+?)\s*$/.exec(line);
+    if (heading) sections.push({ title: heading[1], lines: [] });
+    else sections.at(-1).lines.push(line);
+  }
+  return sections;
+}
+export function joinSections(sections) {
+  const body = sections.map(({ title, lines }) => {
+    const text = lines.join('\n').trim();
+    if (title === null) return text;
+    return text ? `## ${title}\n\n${text}` : `## ${title}`;
+  });
+  return `${body.filter(Boolean).join('\n\n')}\n`;
+}
+
+const PASSAGE = 1_600;
+/** Um MD em trechos, cada um com as suas linhas: todo título abre um, e seção comprida se divide entre parágrafos e tópicos. */
+export function splitPassages(text) {
+  const passages = [];
+  const lines = text.split('\n');
+  let section = null;
+  let title = '';
+  let start = 0;
+  let size = 0;
+  let fenced = false;
+  const close = (end) => {
+    while (end > start && !lines[end - 1].trim()) end--;
+    while (start < end && !lines[start].trim()) start++;
+    const own = lines.slice(start, end);
+    if (own.slice(/^#/.test(own[0] ?? '') ? 1 : 0).join('').trim()) passages.push({ section, title, line: start + 1, end, text: own.join('\n') });
+  };
+  for (const [index, line] of lines.entries()) {
+    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+    const heading = !fenced && /^(#{1,6}) (.+?)\s*$/.exec(line);
+    if (heading || (!fenced && size > PASSAGE && /^(?:$|[-*|>\d])/.test(line))) {
+      close(index);
+      start = index;
+      size = 0;
+      if (heading) title = heading[2].replace(/\(?\[([^\]]+)\]\([^)]*\)\)?/g, '$1');
+      if (heading && heading[1].length <= 2) section = heading[1].length === 2 ? heading[2] : null;
+    }
+    size += line.length;
+  }
+  close(lines.length);
+  return passages;
+}
+
+const RULE = new RegExp(`^- \\*\\*(${SLUG})\\*\\*\\s*(?:—|:|-)\\s*(.+?)(?:\\s*\\((SPEC-\\d{8}-\\d{4})\\))?$`);
+const ruleLine = (slug, text, spec) => `- **${slug}** — ${text}${spec ? ` (${spec})` : ''}`;
+const shortId = (id) => /^SPEC-\d{8}-\d{4}/.exec(id)?.[0] ?? id;
+
+function headerField(lines, names) {
+  const start = lines.findIndex((line) => names.some((name) => line.startsWith(`**${name}:**`)));
+  if (start === -1) return '';
+  const values = [lines[start].replace(/^\*\*[^*]+:\*\*\s*/, '')];
+  for (const line of lines.slice(start + 1)) {
+    if (!/^\s+- /.test(line)) break;
+    values.push(line.replace(/^\s+- /, ''));
+  }
+  return values.filter(Boolean).join(', ').trim();
+}
+
+/** Campo opcional da área: links para o que ela tem em docs/guides e não é regra. */
+export const GUIDES = 'Material de referência';
+
+export function parseArea(name, text) {
+  const sections = splitSections(text);
+  const header = sections[0].lines;
+  const linesOf = (kind) => sections.filter((section) => section.title && SECTIONS[kind].match.test(section.title)).flatMap((section) => section.lines);
+  const rules = new Map();
+  const problems = [];
+  for (const line of linesOf('rules')) {
+    if (!line.startsWith('- ')) continue;
+    const match = RULE.exec(line);
+    if (!match) problems.push(`regra sem chave: "${oneLine(line, 70)}"`);
+    else if (rules.has(match[1])) problems.push(`chave repetida: ${name}/${match[1]}`);
+    else rules.set(match[1], { text: match[2], spec: match[3] ?? null });
+  }
+  const bullets = (kind) => linesOf(kind).filter((line) => line.startsWith('- '));
+  for (const field of ['Resumo', 'Keywords', 'Arquivos principais']) if (header.filter((line) => line.startsWith(`**${field}:**`)).length > 1) problems.push(`campo repetido: ${field}`);
+  return {
+    name,
+    sections,
+    rules,
+    problems,
+    summary: headerField(header, ['Resumo']),
+    keywords: splitList(headerField(header, ['Keywords', 'Palavras'])),
+    files: splitList(headerField(header, ['Arquivos principais', 'Arquivos'])),
+    guides: splitList(headerField(header, [GUIDES])),
+    decisions: bullets('decisions').filter((line) => !/\[(obsoleta|substitu)/.test(line)),
+    traps: bullets('traps'),
+    rejected: bullets('rejected'),
+    legacy: sections.filter((section) => /^Estado atual/i.test(section.title ?? '')).flatMap((section) => section.lines).join('\n').trim(),
+    prose: splitPassages(text).filter(({ section }) => section && !/^Specs desta feature/i.test(section) && !Object.values(SECTIONS).some(({ match }) => match.test(section))),
+  };
+}
+
+/** A área mora em docs/features/<área>.md. Em projeto antigo pode estar em docs/features/<área>/main.md, e fica onde está: os links para ela continuam valendo. */
+const areaFile = (name) => {
+  const nested = `docs/features/${name}/main.md`;
+  return !exists(`docs/features/${name}.md`) && exists(nested) ? nested : `docs/features/${name}.md`;
+};
+function loadAreas() {
+  const areas = new Map();
+  const walk = (dir, prefix) => {
+    if (!exists(dir)) return;
+    for (const entry of fs.readdirSync(at(dir), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isDirectory()) walk(`${dir}/${entry.name}`, `${prefix}${entry.name}/`);
+      else if (/\.md$/.test(entry.name) && !/\.history\.md$/.test(entry.name)) {
+        const folder = prefix.slice(0, -1);
+        const name = entry.name === 'main.md' && folder && !exists(`docs/features/${folder}.md`) ? folder : `${prefix}${entry.name.slice(0, -3)}`;
+        areas.set(name, parseArea(name, read(`${dir}/${entry.name}`)));
+      }
+    }
+  };
+  walk('docs/features', '');
+  return areas;
+}
+/** A ordem em que `loadAreas` percorre as pastas: sem ela, o índice que o fechar grava não é o que o lint espera. */
+function inFolderOrder(areas) {
+  const places = [...areas].map((entry) => ({ entry, parts: areaFile(entry[0]).split('/') }));
+  places.sort((a, b) => {
+    const level = a.parts.findIndex((part, index) => part !== b.parts[index]);
+    return level < 0 ? 0 : a.parts[level].localeCompare(b.parts[level]);
+  });
+  return new Map(places.map(({ entry }) => entry));
+}
+/** `docs/features/web/main.md` guarda a área `web`. Escrita como `web/main`, viraria uma área nova por cima daquela. */
+const ownerOf = (name, areas) => (areas.has(name) ? name : name.replace(/\/main$/, ''));
+/** Área opcional com o que vale no projeto inteiro (a constituição): entra em todo recorte. */
+const COMMON_AREA = 'projeto';
+/** Tipo dos trechos de uma área que ainda são texto corrido. */
+const PROSE = 'texto';
+const splitKey = (key) => [key.slice(0, key.lastIndexOf('/')), key.slice(key.lastIndexOf('/') + 1)];
+const findRule = (areas, key) => {
+  const [area, slug] = splitKey(key);
+  return areas.get(area)?.rules.get(slug) ?? null;
+};
+const allKeys = (areas) => [...areas.values()].flatMap((area) => [...area.rules.keys()].map((slug) => `${area.name}/${slug}`));
+
+function newAreaText(name, { summary = '', keywords = [], files = [] }) {
+  return [
+    `# Feature: ${name}`,
+    '',
+    `**Keywords:** ${keywords.join(', ')}`,
+    `**Arquivos principais:** ${files.join(', ')}`,
+    `**Resumo:** ${summary}`,
+    '',
+    ...Object.values(SECTIONS).flatMap(({ title }) => [`## ${title}`, '']),
+  ].join('\n');
+}
+
+function buildIndex(areas) {
+  const rows = [...areas.values()].map((area) => `- [${area.name}](${areaFile(area.name).slice('docs/'.length)}): ${area.summary || '(sem resumo)'}${area.keywords.length ? ` · ${area.keywords.slice(0, 8).join(', ')}` : ''}`);
+  return ['# Áreas do projeto', '', '> Gerado pelo specctl a partir de `docs/features/`. Não edite.', '', ...rows, ''].join('\n');
+}
+
+// ───────────────────────────────────────────── SPEC: contrato, tarefas, estado
+
+const specDirs = (phase) =>
+  exists(`docs/${phase}`)
+    ? fs.readdirSync(at(`docs/${phase}`), { withFileTypes: true }).filter((entry) => entry.isDirectory() && SPEC_ID.test(entry.name)).map((entry) => entry.name).sort()
+    : [];
+
+export function parseContractLine(line) {
+  const match = CONTRACT_LINE.exec(line.trim());
+  if (!match) return null;
+  const [, box, action, key, rest] = match;
+  const [, text, kind, how] = /^(.*?)(?:\s*\|\s*(manual|comando):\s*(.+))?$/.exec(rest);
+  return { action, key, text: text.trim(), done: Boolean(box?.trim()), check: kind ? { kind, how: how.replace(/^`|`$/g, '') } : null };
+}
+const contractText = ({ action, key, text, check }) => `${action} ${key}: ${text}${check ? ` | ${check.kind}: ${check.kind === 'comando' ? `\`${check.how}\`` : check.how}` : ''}`;
+const contractLine = (item, done = item.done) => `- [${done ? 'x' : ' '}] ${contractText(item)}`;
+
+function parseTask(line) {
+  const match = TASK_LINE.exec(line);
+  if (!match) return null;
+  const [title, ...fields] = match[2].split('|').map((part) => part.trim());
+  const field = (name) => fields.find((part) => plain(part).startsWith(`${name}:`))?.replace(/^[^:]+:\s*/, '') ?? '';
+  return {
+    number: Number(match[1]),
+    title,
+    files: splitList(field('arquivos')),
+    keys: splitList(field('regras')),
+    depends: [...field('depende').matchAll(/T?(\d+)/g)].map((found) => Number(found[1])),
+  };
+}
+
+function loadSpec(phase, id) {
+  const dir = `docs/${phase}/${id}`;
+  const sections = splitSections(read(`${dir}/main.md`));
+  const head = sections[0].lines.join('\n');
+  const field = (name) => new RegExp(`\\*\\*${name}:\\*\\*\\s*([^|\\n]*)`).exec(head)?.[1].trim() ?? '';
+  const bodyOf = (title) => sections.find((section) => section.title && plain(section.title) === plain(title))?.lines ?? [];
+  const contract = [];
+  const problems = [];
+  for (const line of bodyOf('Contrato')) {
+    if (!line.trim() || /^\s+/.test(line) || line.startsWith('<!--')) continue;
+    const item = parseContractLine(line);
+    if (item) contract.push(item);
+    else problems.push(`linha do contrato fora do formato: "${oneLine(line, 80)}"`);
+  }
+  return {
+    id,
+    dir,
+    phase,
+    sections,
+    contract,
+    problems,
+    title: (/^# SPEC-[\w-]+:\s*(.+)$/m.exec(head)?.[1] ?? id).trim(),
+    size: field('Porte').toUpperCase() || 'M',
+    areas: splitList(field('Áreas') || field('Features')),
+    branch: field('Branch'),
+    base: field('Base'),
+    depends: field('Depende de').match(new RegExp(SPEC_ID, 'g')) ?? [],
+    tasks: bodyOf('Tarefas').map(parseTask).filter(Boolean),
+    memory: bodyOf('Memória').filter((line) => line.startsWith('- ')),
+    request: bodyOf('Pedido').map((line) => line.replace(/^>\s?/, '')).join('\n').trim(),
+    text: (title) => bodyOf(title).join('\n').trim(),
+    state: (name, fallback = null) => readJson(`${dir}/.estado/${name}.json`, fallback),
+    save: (name, value) => writeJson(`${dir}/.estado/${name}.json`, value),
+  };
+}
+
+/** Uma SPEC ativa por branch: os comandos não precisam receber o id. */
+function activeSpec(flags = {}) {
+  const ids = specDirs('active');
+  if (flags.spec) {
+    const id = ids.find((candidate) => candidate.startsWith(flags.spec) || candidate.endsWith(flags.spec));
+    return id ? loadSpec('active', id) : fail(`SPEC não encontrada em docs/active: ${flags.spec}`);
+  }
+  if (ids.length === 0) fail(`nenhuma SPEC ativa nesta branch. Abra uma: ${TOOL} abrir "<título>" --porte P|M|G --areas a,b`);
+  if (ids.length > 1) fail(`há mais de uma SPEC ativa; escolha com --spec:\n${ids.map((id) => `  ${id}`).join('\n')}`);
+  return loadSpec('active', ids[0]);
+}
+
+function saveSections(spec, replacements) {
+  const sections = [...spec.sections];
+  for (const [title, body] of Object.entries(replacements)) {
+    const lines = body.trim().split('\n');
+    const index = sections.findIndex((section) => section.title && plain(section.title) === plain(title));
+    if (index >= 0) sections[index] = { title: sections[index].title, lines };
+    else sections.push({ title, lines });
+  }
+  write(`${spec.dir}/main.md`, joinSections(sections));
+  return loadSpec(spec.phase, spec.id);
+}
+
+/** Outras SPECs em voo, lidas direto das branches: o Git é o registro, ninguém preenche reserva à mão. */
+const claimFile = (id) => `docs/claims/${id}.md`;
+
+/** Avisos na branch principal: a SPEC está numa branch que este clone talvez nem tenha. Vale também o formato da v4.1. */
+function claims() {
+  if (!exists('docs/claims')) return [];
+  const names = fs.readdirSync(at('docs/claims')).map((name) => name.replace(/\.md$/, '')).filter((name) => SPEC_ID.test(name));
+  return names.map((id) => {
+    const text = read(claimFile(id));
+    const field = (label) => new RegExp(`^\\*\\*(?:${label}):\\*\\* *(.+)$`, 'm').exec(text)?.[1].trim() ?? '';
+    const over = ['archive', 'discard'].some((phase) => exists(`docs/${phase}/${id}`));
+    return { id, over, title: field('Título') || id, branch: field('Branch').replace(/^—$/, '') || 'branch não informada', since: field('Desde|Ativada em'), who: field('Quem|Owner'), areas: splitList(field('Áreas|Features')) };
+  });
+}
+
+function specsInOtherBranches() {
+  const seen = specsInOtherRefs();
+  const announced = claims().filter((claim) => !claim.over && !exists(`docs/active/${claim.id}`));
+  return [
+    ...seen.filter(({ id }) => !announced.some((claim) => claim.id === id)),
+    ...announced.map((claim) => ({ keys: seen.find(({ id }) => id === claim.id)?.keys ?? [], ...claim })),
+  ];
+}
+
+function specsInOtherRefs() {
+  const skip = new Set([currentBranch(), ...manifest().ramos_protegidos]);
+  const refs = gitText(['for-each-ref', '--sort=-committerdate', '--count=60', '--format=%(refname)', 'refs/heads', 'refs/remotes'])
+    .split('\n')
+    .filter((ref) => ref && !ref.endsWith('/HEAD') && !skip.has(ref.replace(/^refs\/(?:heads|remotes\/[^/]+)\//, '')));
+  if (refs.length === 0) return [];
+  const found = new Map();
+  const { out } = git(['grep', '-E', '^(# SPEC-|- \\[)', ...refs, '--', 'docs/active'], { soft: true });
+  for (const line of out.split('\n')) {
+    const match = /^(refs\/[^:]+):(?:.*\/)?(SPEC-\d{8}-\d{4}-[a-z0-9-]+)\/main\.md:(.*)$/.exec(line);
+    if (!match) continue;
+    const [, ref, id, text] = match;
+    if (!found.has(id)) found.set(id, { id, ref, branch: ref.replace(/^refs\/(heads|remotes)\//, ''), title: id, keys: [] });
+    const spec = found.get(id);
+    if (spec.ref !== ref) continue;
+    if (text.startsWith('# ')) spec.title = text.replace(/^# SPEC-[\w-]+:\s*/, '');
+    const item = parseContractLine(text);
+    if (item) spec.keys.push({ action: item.action, key: item.key });
+  }
+  return [...found.values()].filter((spec) => !exists(`docs/active/${spec.id}`) && !exists(`docs/archive/${spec.id}`));
+}
+
+export function similarity(a, b) {
+  const grams = (text) => new Set([...plain(text)].slice(0, -1).map((char, index, list) => char + (list[index + 1] ?? '')).concat(plain(text).slice(-2)));
+  const [left, right] = [grams(a), grams(b)];
+  const shared = [...left].filter((gram) => right.has(gram)).length;
+  return (2 * shared) / (left.size + right.size || 1);
+}
+const closest = (value, options, minimum = 0.55) =>
+  options.map((option) => [similarity(value, option), option]).filter(([score]) => score >= minimum).sort((a, b) => b[0] - a[0]).slice(0, 3).map(([, option]) => option);
+
+/** Problemas de formato e de coerência do contrato com a memória das áreas. */
+function contractProblems(spec, areas) {
+  const problems = [...spec.problems];
+  const seen = new Set();
+  if (spec.contract.length === 0) problems.push('o contrato está vazio');
+  for (const item of spec.contract) {
+    const { action, key } = item;
+    if (seen.has(key)) problems.push(`chave repetida no contrato: ${key}`);
+    seen.add(key);
+    if (action === 'entrega') {
+      if (!item.check) problems.push(`entrega ${key}: diga como conferir, com "| manual: ..." ou "| comando: ..."`);
+      continue;
+    }
+    if (!key.includes('/')) {
+      problems.push(`${action} ${key}: a chave é area/regra`);
+      continue;
+    }
+    const [area, slug] = splitKey(key);
+    if (ownerOf(area, areas) !== area) problems.push(`${action} ${key}: a área se chama ${ownerOf(area, areas)}; "main" é só o arquivo dela. Escreva ${ownerOf(area, areas)}/${slug}`);
+    const known = findRule(areas, key);
+    if (action === 'nova' && known) problems.push(`nova ${key}: essa regra já existe. Use "muda" (ou "vale", se ela só se aplica aqui)`);
+    if (action !== 'nova' && !known) {
+      const options = closest(key, allKeys(areas));
+      problems.push(`${action} ${key}: não existe na memória${options.length ? `. Parecidas: ${options.join(', ')}` : ''}`);
+    }
+  }
+  return problems;
+}
+
+/** O que mudou no contrato depois do lacre. Redução só passa com a palavra do usuário. */
+function sealChanges(spec) {
+  const seal = spec.state('lacre');
+  if (!seal) return null;
+  const current = new Map(spec.contract.map((item) => [item.key, contractText(item)]));
+  const removed = [];
+  const changed = [];
+  for (const { key, text } of seal.linhas) {
+    if (!current.has(key)) removed.push({ key, text });
+    else if (current.get(key) !== text) changed.push({ key, before: text, after: current.get(key) });
+  }
+  const sealed = new Set(seal.linhas.map((line) => line.key));
+  return { seal, removed, changed, added: spec.contract.filter((item) => !sealed.has(item.key)) };
+}
+
+/** Lacra o contrato, ou atualiza o lacre com o que foi acrescentado. */
+function sealContract(spec, areas, { reason, approval } = {}) {
+  const changes = sealChanges(spec);
+  const lines = spec.contract.map((item) => ({ key: item.key, text: contractText(item) }));
+  const before = Object.fromEntries(spec.contract.filter((item) => ['muda', 'remove'].includes(item.action)).map((item) => [item.key, findRule(areas, item.key)?.text ?? null]));
+  if (!changes) {
+    spec.save('lacre', { em: now(), aprovado: approval ?? null, linhas: lines, antes: before, emendas: [], reducoes: [] });
+    return 'novo';
+  }
+  const { seal, removed, changed, added } = changes;
+  if (removed.length) {
+    fail([
+      'o contrato encolheu depois do lacre:',
+      ...removed.map((line) => `  - ${line.text}`),
+      'Só o usuário reduz o contrato. Devolva a linha, ou registre a decisão dele:',
+      `  ${TOOL} adiar <chave> --cita "<frase do usuário>"`,
+    ].join('\n'));
+  }
+  if (changed.length && !reason) {
+    fail([
+      'o texto do contrato mudou depois do lacre:',
+      ...changed.map((line) => `  antes:  ${line.before}\n  agora:  ${line.after}`),
+      `Se é correção, registre o motivo; ele aparece no fechamento: ${TOOL} contrato --motivo "<por quê>"`,
+    ].join('\n'));
+  }
+  if (!changed.length && !added.length && !approval && !reason) return 'igual';
+  spec.save('lacre', {
+    ...seal,
+    aprovado: approval ?? seal.aprovado,
+    linhas: lines,
+    antes: reason ? { ...seal.antes, ...before } : { ...before, ...seal.antes },
+    emendas: [...seal.emendas, ...changed.map((line) => ({ em: now(), chave: line.key, antes: line.before, depois: line.after, motivo: reason })), ...added.map((item) => ({ em: now(), chave: item.key, antes: null, depois: contractText(item), motivo: reason ?? 'acréscimo' }))],
+  });
+  return changed.length ? 'emendado' : 'ampliado';
+}
+
+/** Regra mudada com o teste de antes não está provada: ele prova o que valia. Vale linha nova no trecho que cita a chave, até a próxima citação. */
+function staleRules(spec, status, proofs) {
+  const rules = status.filter((item) => item.action === 'muda' && item.ok);
+  if (!rules.length) return [];
+  const touched = diffLines(spec, unique(rules.flatMap(({ key }) => proofs.get(key).map(({ file }) => file))));
+  const isFresh = ({ file, line }) => {
+    const later = unique([...proofs.values()].flat().filter((place) => place.file === file && place.line > line).map((place) => place.line)).sort((a, b) => a - b);
+    // Citações coladas são do mesmo teste.
+    const end = later.find((next, index) => next - (later[index - 1] ?? line) > 1) ?? Infinity;
+    return touched.get(file).added.some((entry) => entry.line >= line && entry.line < end);
+  };
+  return rules.filter(({ key }) => !proofs.get(key).some(isFresh)).map(({ key, proof }) => `${key}: a regra mudou, e o teste que a cita (${proof}) é o de antes`);
+}
+
+/** Requisito numerado do pedido que nenhuma linha cita: no PRD de quinze itens, é o que some calado. */
+function forgottenRequirements(spec) {
+  const ids = (text) => unique((text.match(/\bRN?F-?\d+\b/g) ?? []).map((id) => id.replace('-', '')));
+  const told = ids([...spec.contract.map(contractText), spec.text('Fora'), ...spec.state('lacre', { reducoes: [] }).reducoes.map((item) => item.texto)].join('\n'));
+  return unique(spec.text('Pedido').match(/\bRN?F-?\d+\b/g) ?? []).filter((id) => !told.includes(id.replace('-', '')));
+}
+
+/** Ondas de tarefas: respeita dependências e nunca põe dois donos no mesmo arquivo ao mesmo tempo. */
+export function planWaves(tasks) {
+  const problems = [];
+  const notes = [];
+  const byNumber = new Map(tasks.map((task) => [task.number, task]));
+  if (byNumber.size !== tasks.length) problems.push('há duas tarefas com o mesmo número');
+  for (const task of tasks) {
+    if (task.files.length === 0) problems.push(`T${task.number} não declara arquivos`);
+    for (const number of task.depends) if (!byNumber.has(number)) problems.push(`T${task.number} depende de T${number}, que não existe`);
+  }
+  const waves = [];
+  const placed = new Map();
+  let pending = [...tasks];
+  while (pending.length && problems.length === 0) {
+    const ready = pending.filter((task) => task.depends.every((number) => placed.has(number)));
+    if (ready.length === 0) {
+      problems.push(`dependência em círculo: ${pending.map((task) => `T${task.number}`).join(', ')}`);
+      break;
+    }
+    const wave = [];
+    for (const task of ready) {
+      const clash = wave.find((other) => other.files.some((file) => task.files.includes(file)));
+      if (clash) notes.push(`T${task.number} foi para depois de T${clash.number}: as duas mexem em ${task.files.filter((file) => clash.files.includes(file)).join(', ')}`);
+      else wave.push(task);
+    }
+    waves.push(wave);
+    for (const task of wave) placed.set(task.number, waves.length);
+    pending = pending.filter((task) => !placed.has(task.number));
+  }
+  return { waves, problems, notes };
+}
+
+// ───────────────────────────────────────────── código: árvore, mudanças, provas
+
+const isAncestor = (older, newer) => git(['merge-base', '--is-ancestor', older, newer], { soft: true }).ok;
+
+/** Commit de onde a SPEC partiu. Se a base avançou e foi trazida para cá, vale o ponto mais novo. */
+const bases = new Map();
+function baseCommit(spec) {
+  if (!bases.has(spec.id)) bases.set(spec.id, findBase(spec));
+  return bases.get(spec.id);
+}
+function findBase(spec) {
+  const opened = spec.state('abertura', {}).base;
+  if (opened === EMPTY_TREE) return opened;
+  const merged = spec.base ? gitText(['merge-base', 'HEAD', spec.base]) : '';
+  if (merged && merged === opened) return opened;
+  if (!opened || !isAncestor(opened, 'HEAD')) return merged || headCommit();
+  return merged && isAncestor(opened, merged) ? merged : opened;
+}
+
+const blobOf = (file) => (exists(file) ? git(['hash-object', '--', file]).out.trim() : '');
+
+/** O que já se leu do git nesta execução. Depois de rodar um comando do projeto, ou de commitar, os arquivos podem ser outros: `forget`. */
+let fromGit = {};
+const forget = () => {
+  fromGit = {};
+};
+const remembered = (name, find) => (fromGit[name] ??= find());
+
+/** O que difere do índice, num processo só: apagados (R), mudados (C) e novos (?). */
+const unstaged = () =>
+  remembered('unstaged', () => {
+    const files = { R: [], C: [], '?': [] };
+    for (const entry of gitList(['ls-files', '-t', '--deleted', '--modified', '--others', '--exclude-standard'])) files[entry[0]]?.push(entry.slice(2));
+    return files;
+  });
+const untracked = () => unstaged()['?'];
+/** Arquivos de código diferentes da base, com o que ainda não foi commitado. */
+function changedFiles(spec) {
+  const tracked = gitList(['diff', '--name-only', '--no-renames', '--relative', baseCommit(spec)]);
+  const before = spec.state('abertura', {}).sujos ?? {};
+  return unique([...tracked, ...untracked()]).filter((file) => !isDocs(file) && !(file in before && before[file] === blobOf(file))).sort();
+}
+
+/** Impressão digital do conteúdo do código. Depende só do conteúdo: é a mesma antes e depois do commit. */
+const codeTree = () => remembered('codeTree', findCodeTree);
+function findCodeTree() {
+  const entries = new Map();
+  for (const line of gitList(['ls-files', '--stage'])) {
+    const [, blob, file] = /^\d+ ([0-9a-f]+) \d\t([\s\S]+)$/.exec(line);
+    entries.set(file, blob);
+  }
+  const gone = new Set(unstaged().R);
+  const dirty = unique([...unstaged().C, ...untracked()]).filter((file) => !gone.has(file) && !isDocs(file) && !file.endsWith('/'));
+  if (dirty.length) {
+    // --stdin-paths conta os caminhos a partir da raiz do repositório, não da pasta atual
+    const prefix = path.relative(repository().top, root).replace(/\\/g, '/');
+    const hashes = git(['hash-object', '--stdin-paths'], { input: dirty.map((file) => `${path.posix.join(prefix, file)}\n`).join('') }).out.trim().split('\n');
+    dirty.forEach((file, index) => entries.set(file, hashes[index]));
+  }
+  const lines = [...entries].filter(([file]) => !gone.has(file) && !isDocs(file)).map(([file, blob]) => `${file} ${blob}`);
+  return sha(lines.sort().join('\n'));
+}
+
+/** Onde cada regra é provada: a chave aparece no título do teste ou num comentário dele. */
+function findProofs(areaNames) {
+  const proofs = new Map();
+  if (areaNames.length === 0) return proofs;
+  const names = areaNames.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const token = new RegExp(`(?<![\\w/.-])((?:${names})/${SLUG})(?![\\w/-]|\\.\\w)`, 'g');
+  const pathspecs = [...manifest().provas, '**/*.rs'].map((glob) => `:(glob)${glob}`);
+  const { out } = git(['grep', '-n', '-I', '--untracked', '-E', `(${names})/[a-z0-9]`, '--', ...pathspecs], { soft: true });
+  for (const line of out.split('\n')) {
+    const match = /^(.+?):(\d+):(.*)$/.exec(line);
+    if (!match || isDocs(match[1])) continue;
+    if (match[1].endsWith('.rs') && !isTest(match[1]) && Number(match[2]) < testsStart(match[1])) continue;
+    for (const [, key] of match[3].matchAll(token)) {
+      if (!proofs.has(key)) proofs.set(key, []);
+      proofs.get(key).push({ file: match[1], line: Number(match[2]) });
+    }
+  }
+  return proofs;
+}
+const areaNamesOf = (areas, spec) => unique([...areas.keys(), ...(spec?.contract ?? []).filter((item) => item.key.includes('/')).map((item) => splitKey(item.key)[0])]);
+
+/** Situação de cada linha do contrato, calculada; caixa marcada à mão não vale nada. */
+function contractStatus(spec, areas, proofs) {
+  const manual = spec.state('manuais', {});
+  const commands = spec.state('comandos', {});
+  return spec.contract.map((item) => {
+    if (item.action === 'entrega') {
+      if (item.check?.kind === 'manual') return { ...item, ok: Boolean(manual[item.key]), proof: manual[item.key]?.evidencia ?? null, missing: `confira e registre: ${TOOL} provar ${item.key} "<o que você viu>"` };
+      const run = commands[item.key];
+      return { ...item, ok: Boolean(run?.ok) && run.comando === item.check?.how, proof: run?.ok ? `\`${run.comando}\`` : null, missing: 'o comando ainda não passou' };
+    }
+    const places = proofs.get(item.key) ?? [];
+    if (item.action === 'remove') return { ...item, ok: places.length === 0, proof: 'nenhum teste cita a regra', missing: `ainda há teste citando a regra: ${places[0]?.file}:${places[0]?.line}` };
+    return { ...item, ok: places.length > 0, proof: places[0] ? `${places[0].file}:${places[0].line}` : null, missing: `nenhum teste cita ${item.key}` };
+  });
+}
+
+// ───────────────────────────────────────────── testes: escolha, execução, leitura da falha
+
+const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const COUNTERS = [
+  /^(?:ℹ|#) tests (\d+)/gm, // node:test
+  /^\s*Tests:?\s.*?(\d+) passed/gm, // jest, vitest
+  /^(?:=+ )?(?:\d+ [a-z]+, )*(\d+) passed\b.*\bin [\d.]+s/gm, // pytest, com ou sem -q
+  /^Ran (\d+) tests? in /gm, // unittest
+  /test result: \w+\. (\d+) passed/g, // cargo
+  /^\s*Summary \[[^\]]*\]\s+[\d/]+ tests? run: (\d+) passed/gm, // cargo-nextest
+  /^ {2}(\d+) passed \([\d.]+(?:ms|s|m|h)\)$/gm, // playwright
+  /^\s*(\d+) passing/gm, // mocha
+  /OK \((\d+) tests?/g, // phpunit
+  /^(?:\[\w+\] )?Tests run: (\d+), Failures: \d+, Errors: \d+, Skipped: \d+$/gm, // maven, linha do total
+  /^(\d+) examples?, \d+ failures?/gm, // rspec
+  /Passed:\s+(\d+)/g, // dotnet
+  /Executed (\d+) tests?/g, // xcode
+  /\+(\d+)(?: ~\d+)?: All tests passed/g, // flutter
 ];
+const NO_TESTS = /No tests? (?:found|ran|files? found|were (?:found|executed))|collected 0 items|no tests to run/i;
 
-// ---------------------------------------------------------------- utilitários
+/** Quantos testes a saída diz que rodaram, somando os executores da suíte; null quando o formato não é conhecido. */
+export function countTests(output) {
+  const found = COUNTERS.flatMap((pattern) => [...output.matchAll(pattern)]);
+  if (found.length) return found.reduce((total, match) => total + Number(match[1]), 0);
+  const goWithoutTests = /\[no test files\]/.test(output) && !/^(?:ok|FAIL)\s/m.test(output);
+  return goWithoutTests || NO_TESTS.test(output) ? 0 : null;
+}
 
-const P = (...s) => path.join(...s);
-const exists = (p) => fs.existsSync(p);
-const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
-const read = (p) => fs.readFileSync(p, 'utf8');
-const readSafe = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { return ''; } };
-const bytesOf = (s) => Buffer.byteLength(s, 'utf8');
-const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const norm = (s) => s.replace(/\r\n/g, '\n');
-// medição canônica de budget (R.16): bytes LF-normalizados — strip BOM e CR ANTES de medir
-const lfText = (s) => String(s).replace(/^﻿/, '').replace(/\r\n?/g, '\n');
-const lfBytes = (s) => bytesOf(lfText(s));
-// comparação semver simples (a >= b) — gates novos só ativam com template_revision ≥ 4.1.0
-function revGte(a, b) {
-  const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
-    const x = pa[i] || 0, y = pb[i] || 0;
-    if (x !== y) return x > y;
+const NOISE = /^\s*(?:✔|√|✓|ok \d+|PASS\b|\(node:\d+\)|at .*(?:node:|node_modules)|npm (?:ERR!|error)|test .+ \.\.\. (?:ok|ignored)\b|running \d+ tests?$|test result: ok\b|(?:Compiling|Checking|Finished|Running|Doc-tests|Blocking) |note: run with `RUST_BACKTRACE|$)/;
+const FAILURE_SECTION = /failing tests:|Failed Tests|=+ FAILURES =+|^failures:$|^\s*● /m;
+const FAILURE_MARK = /✖|✗|✕|×|not ok|\bFAIL(?:ED)?\b|AssertionError|\b\w*Error\b|error(?: TS\d+|\[|:)|panicked|Traceback/;
+
+/** O trecho que explica a falha: os detalhes, sem testes que passaram nem pilha de bibliotecas. */
+export function failureExcerpt(output, maxLines = 70, maxChars = 6000) {
+  const section = FAILURE_SECTION.exec(output);
+  const lines = (section ? output.slice(section.index) : output).split('\n').map((line) => line.trimEnd()).filter((line) => !NOISE.test(line));
+  const first = section ? 0 : Math.max(0, lines.findIndex((line) => FAILURE_MARK.test(line)) - 1);
+  const picked = [];
+  let size = 0;
+  for (const line of lines.slice(first, first + maxLines)) {
+    size += line.length + 1;
+    if (size > maxChars) break;
+    picked.push(line);
   }
-  return true;
+  const left = lines.length - first - picked.length;
+  return [...picked, ...(left > 0 ? [`… mais ${plural(left, 'linha', 'linhas')} no log`] : [])];
 }
 
-function writeFile(p, c) { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, c); }
-function relOf(root, p) { return path.relative(root, p).split(path.sep).join('/'); }
-function pad(n) { return String(n).padStart(2, '0'); }
-function now() { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`; }
-function nowIdParts() { const d = new Date(); return { date: `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`, time: `${pad(d.getHours())}${pad(d.getMinutes())}` }; }
-function parseTs(s) {
-  const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/.exec(String(s).trim());
-  if (!m) return null;
-  return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
-}
-function die(msg) { process.stderr.write(`[specctl] ERRO: ${msg}\n`); process.exit(1); }
-function out(msg) { process.stdout.write(msg + '\n'); }
-function splitList(v) {
-  if (!v || v.trim() === '—' || v.trim() === '-') return [];
-  return v.split(',').map((s) => s.trim()).filter(Boolean);
-}
-function truncate(s, n) { s = s.trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
-
-function scanSecrets(text) {
-  const hits = [];
-  const lines = text.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].includes('<REDACTED')) continue;
-    for (const [tipo, re] of SECRET_PATTERNS) {
-      if (re.test(lines[i])) hits.push({ tipo, line: i + 1, lineText: lines[i] });
+function killTree(child) {
+  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+  else {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch {
+      child.kill('SIGKILL');
     }
   }
-  return hits;
 }
 
-function stripFences(text) { return text.replace(/```[\s\S]*?```/g, '').replace(/<!--[\s\S]*?-->/g, ''); }
+/** Roda um comando do projeto. A saída inteira fica num log; quem chamou recebe só o resumo. */
+function runCommand(name, command) {
+  const started = Date.now();
+  const limit = manifest().tempo_limite_min * 60_000;
+  return new Promise((resolve) => {
+    const chunks = [];
+    const child = spawn(forShell(command), { cwd: root, shell: true, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NO_COLOR: '1', NODE_TEST_CONTEXT: undefined } });
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      killTree(child);
+    }, limit);
+    const finish = (status, extra = '') => {
+      clearTimeout(timer);
+      const output = Buffer.concat(chunks).toString('utf8').replace(ANSI, '').replace(/\r\n/g, '\n') + extra;
+      const log = privateFile(`logs/${name}.log`);
+      fs.mkdirSync(path.dirname(log), { recursive: true });
+      fs.writeFileSync(log, output);
+      resolve({ name, command, ok: status === 0, ms: Date.now() - started, output, log });
+    };
+    child.stdout.on('data', (chunk) => chunks.push(chunk));
+    child.stderr.on('data', (chunk) => chunks.push(chunk));
+    child.on('error', (error) => finish(1, `\n${error.message}\n`));
+    child.on('close', (status) => finish(expired ? 1 : status, expired ? `\nError: passou do limite de ${manifest().tempo_limite_min} min e foi interrompido\n` : ''));
+  });
+}
 
-function walkFiles(dir, { skipDirs = ['.git', 'node_modules', 'tmp'], exts = null } = {}, acc = []) {
-  if (!isDir(dir)) return acc;
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const fp = P(dir, e.name);
-    if (e.isDirectory()) {
-      if (!skipDirs.includes(e.name)) walkFiles(fp, { skipDirs, exts }, acc);
-    } else if (!exts || exts.includes(path.extname(e.name).toLowerCase())) {
-      acc.push(fp);
+const quoteArg = (file) => (/^[\w./@+=:-]+$/.test(file) ? file : `"${file}"`);
+/** Pacote do Cargo dono do arquivo: o do Cargo.toml mais próximo que declara [package]. */
+function cargoPackage(file) {
+  for (let dir = path.posix.dirname(file); ; dir = path.posix.dirname(dir)) {
+    const prefix = dir === '.' ? '' : `${dir}/`;
+    const [, section = ''] = /^\[package\]([\s\S]*?)(?:^\[|$(?![\s\S]))/m.exec(read(`${prefix}Cargo.toml`)) ?? [];
+    const name = /^name\s*=\s*"([^"]+)"/m.exec(section)?.[1];
+    if (name) return { name, prefix };
+    if (!prefix) return null;
+  }
+}
+/** Seleção do Cargo por pacote: tests/x.rs é o alvo x; arquivo de src, os testes que moram no próprio código. */
+function cargoSelections(files) {
+  const packages = new Map();
+  for (const file of files) {
+    const owner = cargoPackage(file);
+    if (!owner) continue;
+    const target = /^tests\/([^/]+)(?:\.rs|\/main\.rs)$/.exec(file.slice(owner.prefix.length))?.[1];
+    const inside = exists(`${owner.prefix}src/lib.rs`) ? '--lib' : '--bins';
+    packages.set(owner.name, new Set([...(packages.get(owner.name) ?? []), target ? `--test ${target}` : inside]));
+  }
+  return [...packages].map(([name, targets]) => `-p ${name} ${[...targets].sort().join(' ')}`);
+}
+
+/**
+ * Comando que roda só estes testes: {arquivos} são eles, {pastas} os pacotes (Go) e {nomes} as classes (Java, C#).
+ * Depois de dois-pontos vai o que separa um do outro: "--tests {nomes: --tests }".
+ * Com {cargo} (Rust), o comando se repete por pacote, com os alvos de cada um.
+ */
+export function testCommand(template, files) {
+  if (template.includes('{cargo}')) return cargoSelections(files).map((selection) => template.replace('{cargo}', selection)).join(' && ');
+  const lists = {
+    arquivos: () => files.map(quoteArg),
+    pastas: () => unique(files.map((file) => `./${path.posix.dirname(file)}`)).map(quoteArg),
+    nomes: () => unique(files.map((file) => path.posix.basename(file).replace(/\.[^.]+$/, ''))),
+  };
+  return template.replace(/\{(arquivos|pastas|nomes)(?::([^}]*))?\}/g, (_, name, separator) => lists[name]().join(separator ?? (name === 'nomes' ? ',' : ' ')));
+}
+/** O cmd do Windows aceita 8 mil caracteres. Com mais testes do que cabe, vale o comando que roda tudo. */
+const COMMAND_LIMIT = process.platform === 'win32' ? 8000 : 100_000;
+const partialCommand = (template, files) => {
+  const command = template ? testCommand(template, files) : '';
+  return command.length < COMMAND_LIMIT ? command : '';
+};
+/** O cmd do Windows só acha "./mvnw" e "vendor/bin/phpunit" com a barra invertida. */
+export const forShell = (command, platform = process.platform) => (platform === 'win32' ? command.replace(/(^|&&\s*)((?:\.\/)?[\w.-]+(?:\/[\w.-]+)*)(?=\s|$)/g, (_, before, program) => before + program.replace(/\//g, '\\')) : command);
+const isSlow = (() => {
+  let match;
+  return (file) => (match ??= matcher(manifest().provas_lentas ?? []))(file);
+})();
+
+const HAS_TESTS = /\b(?:test|it|describe|suite|specify|testWidgets)(?:\.\w+)*\s*\(|\bdef test_|\bfunc Test|#\[(?:\w+::)?test|@Test\b|\[(?:Fact|Theory|Test|TestMethod)\b|\bRSpec\b|extends TestCase/;
+
+/** Em Rust o módulo também é testado por dentro: arquivo de src que mudou, num pacote com teste no próprio código, conta como teste. */
+function inlineTests(code) {
+  const sources = code.filter((file) => file.endsWith('.rs') && /(?:^|\/)src\//.test(file) && exists(file));
+  const tested = new Map();
+  const hasTests = (prefix) => tested.get(prefix) ?? tested.set(prefix, Boolean(git(['grep', '-l', '--untracked', '-E', '#\\[(\\w+::)?test', '--', `:(glob)${prefix}src/**/*.rs`], { soft: true }).out.trim())).get(prefix);
+  return sources.filter((file) => {
+    const owner = cargoPackage(file);
+    return owner && hasTests(owner.prefix);
+  });
+}
+
+/** Em Rust o nome do módulo só vale junto do crate dele: `store::` há em todo lugar, `loja_nucleo::store` não. */
+function rustUsers(code) {
+  const modules = new Map();
+  for (const file of code) {
+    const owner = file.endsWith('.rs') && cargoPackage(file);
+    const [, name] = (owner && /([^/]+)(?:\/mod)?\.rs$/.exec(file)) || [];
+    if (!name || ['lib', 'main', 'mod', 'src'].includes(name)) continue;
+    const crate = owner.name.replace(/-/g, '_');
+    modules.set(crate, [...(modules.get(crate) ?? []), name]);
+  }
+  if (!modules.size) return [];
+  const uses = [...modules].map(([crate, names]) => new RegExp(`\\b${crate}::(?:(?:\\w+::)*|\\{[^;]*?\\b)(?:${names.join('|')})\\b`));
+  const { out } = git(['grep', '-l', '--untracked', '-E', `(${[...modules.keys()].join('|')})::`, '--', ...manifest().provas.map((glob) => `:(glob)${glob}`)], { soft: true });
+  return out.split('\n').filter((file) => file.endsWith('.rs') && isTest(file) && uses.some((use) => use.test(read(file))));
+}
+
+/**
+ * Testes que valem a pena rodar agora: provas do contrato e das áreas tocadas, testes alterados e os que importam o que mudou.
+ * `near`: só as provas do contrato e os testes alterados, para quando a suíte completa vem logo depois.
+ */
+function affectedTests({ spec, areas, proofs, changed, near = false }) {
+  const files = new Set(changed.filter((file) => isTest(file) && exists(file)));
+  const addProofs = (key) => (proofs.get(key) ?? []).forEach((place) => files.add(place.file));
+  for (const item of spec?.contract ?? []) addProofs(item.key);
+  if (near) return [...files].filter((file) => HAS_TESTS.test(read(file)) && !isSlow(file)).sort();
+  const code = changed.filter((file) => !isTest(file));
+  for (const area of areas.values()) {
+    if (area.files.length && code.some(matcher(area.files))) [...area.rules.keys()].forEach((slug) => addProofs(`${area.name}/${slug}`));
+  }
+  const support = changed.filter((file) => isTest(file) && exists(file) && !HAS_TESTS.test(read(file)));
+  rustUsers(code).forEach((file) => files.add(file));
+  const modules = unique([...code.filter((file) => !file.endsWith('.rs')), ...support].map((file) => path.posix.basename(file).replace(/\.[^.]+$/, ''))).filter((name) => /^[\w-]{3,}$/.test(name) && name !== 'index');
+  if (modules.length) {
+    const names = modules.join('|');
+    // -f -: com centenas de arquivos, o padrão não cabe na linha de comando
+    const { out } = git(['grep', '-l', '--untracked', '-E', '-f', '-', '--', ...manifest().provas.map((glob) => `:(glob)${glob}`)], { input: `[/."'](${names})(\\.[a-z]+)?["']|(from|import) [A-Za-z0-9_.]*(${names})\n`, soft: true });
+    out.split('\n').filter((file) => file && isTest(file)).forEach((file) => files.add(file));
+  }
+  const chosen = [...files].filter((file) => HAS_TESTS.test(read(file)));
+  return [...chosen, ...inlineTests(code)].filter((file) => !isSlow(file)).sort();
+}
+
+const suiteCache = () => {
+  try {
+    return JSON.parse(fs.readFileSync(privateFile('suites.json'), 'utf8'));
+  } catch {
+    return {};
+  }
+};
+function rememberSuite(key, value) {
+  const entries = Object.entries({ ...suiteCache(), [key]: value }).slice(-20);
+  fs.mkdirSync(path.dirname(privateFile('suites.json')), { recursive: true });
+  fs.writeFileSync(privateFile('suites.json'), JSON.stringify(Object.fromEntries(entries), null, 1));
+}
+const checkCommands = () => {
+  const { tipos, lint } = manifest().comandos;
+  return [['tipos', tipos], ['lint', lint]].filter(([, command]) => command);
+};
+const suiteKey = (tree) => `${tree}-${sha(JSON.stringify([manifest().comandos.suite, checkCommands()]))}`;
+/** A suíte completa que já passou neste mesmo conteúdo de código, se houver. */
+const greenSuite = () => suiteCache()[suiteKey(codeTree())] ?? null;
+
+const NO_COMMAND = /is not recognized as an internal or external command|não é reconhecido como um comando|command not found|: not found$|No module named|não foi encontrado o comando/im;
+
+function describeRun(result) {
+  const count = countTests(result.output);
+  const empty = result.ok && result.isTest && count === 0;
+  const ok = result.ok && !empty;
+  const detail = empty ? 'nenhum teste rodou' : count !== null && result.isTest ? plural(count, 'teste', 'testes') : '';
+  const lines = [`${result.name}: ${ok ? 'ok' : 'FALHOU'}${detail ? `, ${detail}` : ''} em ${seconds(result.ms)}`];
+  if (!ok) lines.push(...failureExcerpt(result.output).map((line) => `  ${line}`), `  log inteiro: ${shown(result.log)}`);
+  if (!result.ok && result.output.trim().split('\n').length <= 4 && NO_COMMAND.test(result.output)) lines.push(`  o comando não existe nesta máquina. Confira "comandos" em ${MANIFEST}: \`${result.command}\``);
+  return { ...result, ok, count, lines };
+}
+
+async function runAll(commands) {
+  const results = await Promise.all(commands.map(async ({ name, command, isTest: test }) => describeRun({ ...(await runCommand(name, command)), command, isTest: test })));
+  forget();
+  return { ok: results.every((result) => result.ok), results, lines: results.flatMap((result) => result.lines) };
+}
+
+/** Sinal de que falhou algo além de teste: formato, lint, tipos. Aí não há o que reconferir. */
+const OTHER_FAILURE = /^(?:Diff in |would reformat )|\berror TS\d+|✖ \d+ problems?|^\s*\d+:\d+\s+error\s/m;
+const RETRY_LIMIT = 5;
+
+/** O que falhou numa saída do cargo, por alvo. Null se houve erro que não é de teste, ou se faltou algum nome. */
+export function failedCargoTests(output) {
+  const groups = [];
+  let names = [];
+  for (const line of output.split('\n')) {
+    const [, name] = /^test (\S+)(?: - should panic)? \.\.\. FAILED$/.exec(line.trim()) ?? [];
+    const [, target] = /^error: test failed, to rerun pass `([^`]+)`/.exec(line) ?? [];
+    if (name) names.push(name);
+    else if (target) {
+      if (!names.length) return null;
+      groups.push({ target, names });
+      names = [];
+    } else if (/^error(?:\[|:)/.test(line) && !/^error: \d+ targets? failed:/.test(line)) return null;
+  }
+  return groups.length && !names.length ? groups : null;
+}
+
+/** Em que arquivo mora um teste do Rust, como o git procura: `cmd::onboard::tests::x` em `--lib` fica em onboard.rs. */
+function rustTestPlaces(target, name) {
+  const [, file] = /--test (\S+)/.exec(target) ?? [];
+  if (file) return [`*tests/${file}.rs`, `*tests/${file}/*`];
+  const module = name.split('::').slice(0, -1).filter((part) => !/^tests?$/.test(part)).at(-1);
+  return module ? [`*/${module}.rs`, `*/${module}/*`] : ['*src/lib.rs', '*src/main.rs', '*src/tests.rs'];
+}
+
+/** O comando que roda só o que falhou, e quais desses testes já existiam na base. Null quando não dá para isolar. */
+function retryOf(output, spec, changed) {
+  if (OTHER_FAILURE.test(output)) return null;
+  const { arquivo } = manifest().comandos;
+  const base = spec ? baseCommit(spec) : 'HEAD';
+  const groups = failedCargoTests(output);
+  if (groups) {
+    const names = groups.flatMap((group) => group.names);
+    if (names.length > RETRY_LIMIT) return null;
+    const call = (target) => (arquivo?.includes('{cargo}') ? arquivo.replace('{cargo}', target) : `cargo test ${target}`);
+    const old = groups.flatMap(({ target, names: tests }) => tests.filter((name) => git(['grep', '-l', '-E', `fn +${name.split('::').at(-1)} *\\(`, base, '--', ...rustTestPlaces(target, name)], { soft: true }).out.trim()));
+    return { names, old, command: groups.map(({ target, names: tests }) => `${call(target)}${/ -- /.test(call(target)) ? '' : ' --'} --exact ${tests.map(quoteArg).join(' ')}`).join(' && ') };
+  }
+  if (!arquivo || arquivo.includes('{cargo}')) return null;
+  const home = root.replace(/\\/g, '/').toLowerCase();
+  const local = (word) => {
+    const file = word.replace(/\\/g, '/').replace(/^file:\/+(?=[a-z]:)/i, '').replace(/^file:\/\//, '');
+    return (file.toLowerCase().startsWith(`${home}/`) ? file.slice(home.length + 1) : file).replace(/^\.\//, '');
+  };
+  const names = unique(failureExcerpt(output, 400, 60_000).flatMap((line) => (line.match(/[\w@.:/\\-]+\.[a-z]+/gi) ?? []).map(local))).filter((file) => !path.isAbsolute(file) && exists(file) && isTest(file) && HAS_TESTS.test(read(file)));
+  if (!names.length || names.length > RETRY_LIMIT) return null;
+  return { names, old: names.filter((file) => !changed.includes(file) && git(['cat-file', '-e', `${base}:./${file}`], { soft: true }).ok), command: testCommand(arquivo, names) };
+}
+
+/**
+ * Teste que falha no meio dos outros e passa sozinho, no mesmo código, é instável. Se já existia antes da SPEC, não é ela que o conserta:
+ * sai em `unstable`, e quem chamou decide. Se nasceu nela, continua sendo falha.
+ */
+async function recheck(outcome, spec, changed) {
+  const failed = outcome.results.filter((result) => !result.ok);
+  const again = failed.length === 1 && failed[0].isTest && failed[0].count ? retryOf(failed[0].output, spec, changed) : null;
+  if (!again) return outcome;
+  const alone = await runAll([{ name: 'só o que falhou', command: again.command, isTest: true }]);
+  const told = (line) => ({ ...outcome, lines: [...outcome.lines, line] });
+  if (!alone.ok || alone.results[0].count < again.names.length) return told(`rodei só o que falhou, e falhou de novo em ${seconds(alone.results[0].ms)}: não é acaso`);
+  const mine = again.names.filter((name) => !again.old.includes(name));
+  if (mine.length) return told(`falhou junto com os outros e passou sozinho: ${mine.join(', ')}. É instável e é desta SPEC, então conserte: depende de ordem, de tempo ou de algo que outro teste muda`);
+  const known = spec?.state('instaveis', []) ?? [];
+  spec?.save('instaveis', unique([...known, ...again.names]));
+  return { ...told(`falhou junto com os outros, passou sozinho e já existia antes desta SPEC: ${again.names.join(', ')}. É instável; não gaste tempo com ele agora`), unstable: again.names };
+}
+
+/** Suíte completa, com tipos e lint ao lado. Não repete o que já passou no mesmo código. */
+async function fullSuite({ force = false, spec = null, changed = [] } = {}) {
+  const { suite } = manifest().comandos;
+  if (!suite) fail(`falta o comando da suíte em ${MANIFEST}: comandos.suite`);
+  const tree = codeTree();
+  const known = suiteCache()[suiteKey(tree)];
+  if (known && !force) return { ok: true, reused: true, evidence: known, lines: [`suíte completa: já passou neste mesmo código às ${known.em.slice(11)} (${seconds(known.ms)}); não precisa repetir`] };
+  const started = Date.now();
+  const outcome = await recheck(await runAll([{ name: 'suíte completa', command: suite, isTest: true }, ...checkCommands().map(([name, command]) => ({ name, command }))]), spec, changed);
+  const evidence = { em: now(), ms: Date.now() - started, testes: outcome.results[0].count, comando: suite };
+  const changedMeanwhile = codeTree() !== tree;
+  if (outcome.ok && !changedMeanwhile) rememberSuite(suiteKey(tree), evidence);
+  if (outcome.ok && changedMeanwhile) return { ok: false, lines: [...outcome.lines, 'o código mudou enquanto a suíte rodava, então o resultado não vale. Se os próprios testes geram arquivos, ponha-os no .gitignore'] };
+  if (outcome.unstable && spec && !changedMeanwhile) {
+    spec.save('suite-instavel', { chave: suiteKey(tree), evidencia: { ...evidence, instaveis: outcome.unstable } });
+    outcome.lines.push(`Fora isso, a suíte passou. Se nada do que você mudou mexe no que esse teste usa (variável de ambiente, estado global, porta, arquivo em comum), feche com: ${TOOL} fechar --instavel "<por quê>". A suíte não roda de novo`);
+  }
+  return { ok: outcome.ok, unstable: outcome.unstable, evidence, lines: outcome.lines };
+}
+
+/** Testes do que mudou, com tipos e lint ao lado. `whole`: não há comando para rodar só uma parte, então seria a suíte inteira. */
+function changedJobs(files, changed) {
+  const { arquivo, rapida, suite } = manifest().comandos;
+  const jobs = checkCommands().map(([name, command]) => ({ name, command }));
+  // Com {cargo}, teste de outra linguagem não tem comando próprio aqui.
+  const outside = arquivo?.includes('{cargo}') ? files.filter((file) => !cargoPackage(file)) : [];
+  const command = files.length > outside.length ? partialCommand(arquivo, files) : '';
+  if (command) jobs.unshift({ name: `testes do que mudou (${plural(files.length - outside.length, 'arquivo', 'arquivos')})`, command, isTest: true });
+  else if (files.length || changed.length) jobs.unshift({ name: rapida ? 'testes rápidos' : 'suíte completa', command: rapida || suite || fail(`falta comandos.suite em ${MANIFEST}`), isTest: true });
+  return { jobs, whole: !command && !rapida, outside: command ? outside : [] };
+}
+
+/** Roda os testes do que mudou. `near`: a suíte vem logo depois, então não repete o que já passou neste código e, do que falta, roda só estes. */
+async function runChanged(spec, files, changed, { near = null } = {}) {
+  let { jobs, whole, outside } = changedJobs(files, changed);
+  if (!jobs.length) return { ok: true, lines: ['nada mudou desde a base: não há o que testar'] };
+  if (near && whole) return { ok: true, lines: [] };
+  const tree = codeTree();
+  const keyOf = (list) => sha(`${tree}|${list.map((job) => job.command).join('|')}`);
+  if (near && spec.state('parcial') === keyOf(jobs)) return { ok: true, lines: [] };
+  if (near) {
+    ({ jobs, whole, outside } = changedJobs(near, changed));
+    if (!near.length || whole || spec.state('parcial') === keyOf(jobs)) return { ok: true, lines: [] };
+  }
+  const key = keyOf(jobs);
+  const outcome = await recheck(await runAll(jobs), spec, changed);
+  outcome.ok ||= Boolean(outcome.unstable);
+  if (spec && outcome.ok) {
+    spec.save('parcial', key);
+    spec.save('ritmo', outcome.results.find((result) => result.isTest)?.ms ?? 0);
+  }
+  if (outside.length) outcome.lines.push(`não rodei, porque comandos.arquivo só roda Rust: ${outside.join(', ')}`);
+  return outcome;
+}
+
+/** Comandos citados em "entrega ... | comando:" que ainda não passaram neste código. */
+async function runDeliveries(spec) {
+  const tree = codeTree();
+  const saved = spec.state('comandos', {});
+  const pending = spec.contract.filter((item) => item.check?.kind === 'comando' && !(saved[item.key]?.ok && saved[item.key].arvore === tree && saved[item.key].comando === item.check.how));
+  if (pending.length === 0) return { ok: true, lines: [] };
+  const commands = unique(pending.map((item) => item.check.how));
+  const outcome = await runAll(commands.map((command, index) => ({ name: `entrega-${index + 1}`, command })));
+  for (const item of pending) saved[item.key] = { ok: outcome.results[commands.indexOf(item.check.how)].ok, comando: item.check.how, arvore: tree, em: now() };
+  spec.save('comandos', saved);
+  return { ok: outcome.ok, lines: outcome.results.flatMap((result, index) => (result.ok ? [`entrega: \`${commands[index]}\` ok em ${seconds(result.ms)}`] : [`entrega: \`${commands[index]}\``, ...result.lines])) };
+}
+
+// ───────────────────────────────────────────── conferência mecânica do diff
+
+/** O terceiro valor marca o que também aparece em exemplo e em teste, e por isso não conta lá. */
+const SECRET_PATTERNS = [
+  ['chave da AWS', /\bAKIA[0-9A-Z]{16}\b/],
+  ['chave privada', /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----/],
+  ['token do GitHub', /\bgh[pousr]_[A-Za-z0-9]{36}\b/],
+  ['token do Slack', /\bxox[baprs]-[A-Za-z0-9-]{10,}/],
+  ['chave de API', /\b(?:sk|rk)[-_](?:live|proj|ant)[-_][A-Za-z0-9_-]{16,}/],
+  ['chave do Google', /\bAIza[0-9A-Za-z_-]{35}\b/],
+  ['token do GitHub', /\bgithub_pat_\w{50,}/],
+  ['token JWT', /\beyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{10,}/, true],
+  ['endereço com senha', /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s:/@"'`<>]+:(?!(?:senha|password|pass|secret|pwd|token|x+|\*+|\.+)@)[^\s@/"'`<>${}]{4,}@(?!localhost|127\.|[\w.-]*\bexample\b)[\w-]+\.[\w.-]+/i, true],
+  ['senha escrita', /(?:password|passwd|senha|secret|token|api[_-]?key)["']?\s*[:=]\s*["'](?=[^"']*\d)(?=[^"']*[a-z])[^"'\s$<{]{12,}["']/i, true],
+];
+const secretIn = (text, place, weakToo = true) => {
+  const name = SECRET_PATTERNS.find(([, pattern, weak]) => (weakToo || !weak) && pattern.test(text))?.[0];
+  return name && !manifest().segredos_ignorar.some((item) => place.includes(item) || text.includes(item)) ? name : null;
+};
+/** Só em texto digitado, onde esconder demais não trava ninguém: o corpo da chave privada e a senha sem aspas, como sai de um .env. */
+const TYPED_SECRETS = [
+  ['chave privada', /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z]+ )*PRIVATE KEY-----|$)/],
+  ...SECRET_PATTERNS,
+  ['senha', /(?<=\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SENHA|SECRET|TOKEN|API_?KEY|PRIVATE_KEY)[A-Z0-9_]*\s*[=:]\s*)(?![<$"'{])(?=\S*\d)[^\s"'`,;]{8,}/],
+  ['senha', /(?<=(?:password|passwd|senha|secret|token|api[_-]?key)=)(?![<$"'{])(?=\S*\d)[^\s"'`,;&]{8,}/i],
+];
+/** O que chega digitado vira documento e commit; a senha que veio junto, não. */
+function hideSecrets(text) {
+  const hidden = new Set();
+  const ignored = manifest().segredos_ignorar;
+  let clean = text;
+  for (const [name, pattern] of TYPED_SECRETS) {
+    clean = clean.replace(new RegExp(pattern.source, `${pattern.flags}g`), (found) => {
+      if (ignored.some((item) => found.includes(item) || item.includes(found))) return found;
+      hidden.add(name);
+      return `<oculto: ${name}>`;
+    });
+  }
+  if (hidden.size) say(`tirei do texto antes de gravar: ${[...hidden].join(', ')}. Segredo fica no cofre ou no .env, não em docs/`);
+  return clean;
+}
+
+/** Segredo no que o fechamento vai gravar em docs/. Numa área, só o que é novo: exemplo que já estava lá não trava ninguém. */
+function secretsInDocs(writes) {
+  return writes.filter(([, content]) => !content.includes('\0')).flatMap(([file, content]) => {
+    const before = new Set(file.startsWith('docs/features/') ? read(file).split('\n') : []);
+    const found = String(content).split('\n').map((line, index) => [index + 1, before.has(line) ? null : secretIn(line, file)]);
+    return found.filter(([, name]) => name).map(([line, name]) => `${file}:${line}: parece ${name}. Tire do texto (se for exemplo, inclua em segredos_ignorar no ${MANIFEST})`);
+  });
+}
+const FOCUSED = /\b(?:describe|it|test|context|suite)\.only\s*\(|\bf(?:it|describe)\s*\(/;
+const SKIPPED = /\b(?:describe|it|test|context|suite)\.(?:skip|todo)\s*\(|\bx(?:it|describe|test)\s*\(|@pytest\.mark\.(?:skip|xfail)|@unittest\.skip|\bt\.Skip\(|@(?:Disabled|Ignore)\b|#\[ignore|\bskip:\s*true/;
+const SUPPRESSED = /eslint-disable|@ts-(?:ignore|nocheck)|#\s*(?:noqa|type:\s*ignore|pylint:\s*disable|nosec)|@SuppressWarnings|(?:istanbul|c8|v8) ignore|\/\/\s*nolint/;
+const ASSERTION = /\b(?:assert|expect|should|verify)\b/;
+
+/** Caminhos em lotes que cabem na linha de comando do Windows, de 32 mil caracteres. */
+function inBatches(paths, limit = 20_000) {
+  const batches = [];
+  let size = Infinity;
+  for (const file of paths) {
+    if (size + file.length > limit) {
+      batches.push([]);
+      size = 0;
     }
+    batches.at(-1).push(file);
+    size += file.length + 3;
   }
-  return acc;
+  return batches;
 }
-
-// ---------------------------------------------------------------- git
-
-function gitRun(args, cwd) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
-  return { ok: !r.error && r.status === 0, out: (r.stdout || '').trim(), err: (r.stderr || (r.error && r.error.message) || '').trim() };
-}
-// git obrigatório: falha explícita + exit 1 (§15 — nunca engolir erro de git)
-function git(args, cwd) {
-  const r = gitRun(args, cwd);
-  if (!r.ok) die(`git ${args.join(' ')} falhou: ${r.err || '(sem stderr)'} — corrija o estado do git antes de continuar`);
-  return r.out;
-}
-// git opcional (hooks/brief): degrada com AVISO EXPLÍCITO no stderr, nunca silencioso
-function gitTry(args, cwd) {
-  const r = gitRun(args, cwd);
-  if (!r.ok) { process.stderr.write(`[specctl] AVISO: git ${args.join(' ')} falhou: ${r.err || '(sem stderr)'}\n`); return null; }
-  return r.out;
-}
-function currentBranch(root) {
-  const a = gitRun(['symbolic-ref', '--short', 'HEAD'], root);
-  if (a.ok) return a.out;
-  const b = gitRun(['rev-parse', '--abbrev-ref', 'HEAD'], root);
-  if (b.ok) return b.out === 'HEAD' ? null : b.out; // detached HEAD: git devolve o literal "HEAD" — não é branch
-  process.stderr.write(`[specctl] AVISO: branch git indeterminável: ${a.err || b.err}\n`);
-  return null;
-}
-const DEFAULT_PROTECTED = ['main', 'master', 'develop', 'homolog', 'hmg'];
-// branches de integração onde SPEC ativa é PROIBIDA (trabalho sempre em branch própria). Configurável no manifesto.
-function protectedBranches(root) {
-  try { const m = manifest(root); if (Array.isArray(m.protected_branches) && m.protected_branches.length) return m.protected_branches; } catch { /* sem manifesto: default */ }
-  return DEFAULT_PROTECTED;
-}
-function isProtectedBranch(b, root) { return !!b && protectedBranches(root).includes(b); }
-// detecta a branch-base (de onde a feature saiu): a branch protegida ancestral do HEAD, na ordem do manifesto; senão o default do repo
-function detectBaseBranch(root, cur) {
-  const prot = protectedBranches(root);
-  for (const p of prot) {
-    if (p === cur) continue;
-    if (gitRun(['merge-base', '--is-ancestor', p, 'HEAD'], root).ok) return p; // exit 0 = p é ancestral de HEAD
+/** Linhas acrescentadas e removidas desde a base, por arquivo de código. */
+function diffLines(spec, changed) {
+  const files = new Map(changed.map((file) => [file, { added: [], removed: [], isNew: false }]));
+  const scopes = changed.length ? inBatches(changed.map((file) => `:(literal)${file}`)) : [['.']];
+  const out = scopes.map((scope) => git(['diff', '--no-color', '--no-renames', '--unified=0', '--relative', '--src-prefix=a/', '--dst-prefix=b/', baseCommit(spec), '--', ...scope]).out).join('');
+  let entry = null;
+  let line = 0;
+  for (const text of out.split('\n')) {
+    if (text.startsWith('diff --git ')) entry = null;
+    else if (!entry && text.startsWith('--- ')) continue;
+    else if (!entry && text.startsWith('+++ ')) continue;
+    else if (text.startsWith('@@')) line = Number(/\+(\d+)/.exec(text)[1]);
+    if (text.startsWith('diff --git ')) entry = files.get(changed.find((file) => text.endsWith(` b/${file}`))) ?? null;
+    else if (entry && text.startsWith('new file mode')) entry.isNew = true;
+    else if (entry && line > 0 && text.startsWith('+') && !text.startsWith('+++ b/')) entry.added.push({ line: line++, text: text.slice(1) });
+    else if (entry && line > 0 && text.startsWith('-') && !text.startsWith('--- a/')) entry.removed.push(text.slice(1));
+    if (text.startsWith('diff --git ')) line = 0;
   }
-  const head = gitRun(['rev-parse', '--abbrev-ref', 'origin/HEAD'], root); // ex.: origin/main → main
-  if (head.ok && head.out) return head.out.replace(/^origin\//, '');
-  return prot.find((p) => p !== cur) || prot[0] || 'main';
-}
-
-// ---------------------------------------------------------------- raiz e manifesto
-
-function findRoot(start) {
-  let dir = path.resolve(start);
-  for (;;) {
-    if (exists(P(dir, 'docs', '.spec-system.json')) || exists(P(dir, 'docs', 'RULES.md'))) return dir;
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
+  for (const file of untracked().filter((name) => files.has(name))) {
+    if (fs.statSync(at(file)).size > 2_000_000) continue;
+    files.set(file, { added: read(file).split('\n').map((text, index) => ({ line: index + 1, text })), removed: [], isNew: true });
   }
-}
-function requireRoot() {
-  const r = findRoot(process.cwd());
-  if (!r) die('projeto não encontrado — nenhum docs/.spec-system.json (nem docs/RULES.md) subindo a partir de ' + process.cwd());
-  return r;
-}
-function manifest(root) {
-  // team: 'solo' (default) | 'multi' — regime DECLARADO, nunca inferido. Em multi: activate imprime a
-  // coreografia de publicação do claim, audit avisa claim não-publicado na main, capsule carrega team=multi.
-  const def = { schema: SCHEMA, template_revision: VERSION, policy: 'standard', interop: 'none', team: 'solo', product: null, commands: {}, protected_branches: DEFAULT_PROTECTED };
-  const p = P(root, 'docs', '.spec-system.json');
-  if (!exists(p)) return { ...def, schema: 'sdd-3-compat' };
-  try { return { ...def, ...JSON.parse(read(p)) }; }
-  catch (e) { process.stderr.write(`[specctl] AVISO: manifesto inválido (${e.message}) — usando defaults\n`); return def; }
+  return files;
 }
 
-// ---------------------------------------------------------------- SPECs
-
-function listSpecs(root) {
-  const specs = [];
-  for (const phase of PHASES) {
-    const base = P(root, 'docs', phase);
-    if (!isDir(base)) continue;
-    for (const e of fs.readdirSync(base, { withFileTypes: true })) {
-      if (e.isDirectory()) specs.push({ id: e.name, phase, dir: P(base, e.name), v3: exists(P(base, e.name, 'state.md.v3.bak')) });
+/** O que uma máquina enxerga melhor que um revisor. "bloqueia" não fecha; "explicar" fecha com motivo registrado. */
+function inspectDiff(spec, changed) {
+  const blocking = [];
+  const explain = [];
+  for (const [file, { added, removed, isNew }] of diffLines(spec, changed)) {
+    const start = testsStart(file);
+    const mixed = start < Infinity;
+    for (const { line, text } of added) {
+      const test = isTest(file) || line >= start;
+      const place = `${file}:${line}`;
+      if (/^(?:<{7}|>{7}) /.test(text)) blocking.push(`${place}: marca de conflito de merge`);
+      if (/^\s*debugger;?\s*$/.test(text)) blocking.push(`${place}: debugger esquecido`);
+      if (test && FOCUSED.test(text)) blocking.push(`${place}: teste isolado com .only esconde os outros`);
+      if (test && SKIPPED.test(text)) explain.push(`${place}: teste desligado`);
+      if (SUPPRESSED.test(text)) explain.push(`${place}: aviso do verificador silenciado`);
+      const secret = secretIn(text, place, !test);
+      if (secret) blocking.push(`${place}: parece ${secret}. Tire do código (se for exemplo, inclua em segredos_ignorar no ${MANIFEST})`);
     }
+    if ((isTest(file) || mixed) && !isNew) {
+      const lost = removed.filter((text) => ASSERTION.test(text)).length - added.filter(({ text }) => ASSERTION.test(text)).length;
+      if (!exists(file)) explain.push(`${file}: arquivo de teste apagado`);
+      else if (lost > 0) explain.push(`${file}: ficou com ${plural(lost, 'verificação', 'verificações')} a menos`);
+    }
+    if (isNew && !isTest(file) && /\.(?:log|tmp|har|dmp)$|(?:^|\/)(?:dump|trace)[^/]*\.(?:json|txt|sql|gz|zip)$/i.test(file)) explain.push(`${file}: parece arquivo temporário`);
+    if (exists(file) && fs.statSync(at(file)).size > 5_000_000) explain.push(`${file}: arquivo com mais de 5 MB`);
   }
-  return specs;
-}
-function activeSpecs(root) { return listSpecs(root).filter((s) => s.phase === 'active'); }
-function idPrefix(id) { return id.slice(0, 18); } // SPEC-YYYYMMDD-HHMM
-function findSpec(root, id) {
-  if (!id) die('informe o id da SPEC (SPEC-YYYYMMDD-HHMM-slug)');
-  const all = listSpecs(root);
-  const exact = all.find((s) => s.id === id);
-  if (exact) return exact;
-  const cand = all.filter((s) => s.id.startsWith(id));
-  if (cand.length === 1) return cand[0];
-  if (cand.length > 1) die(`id ambíguo '${id}' — candidatas: ${cand.map((s) => s.id).join(', ')}`);
-  die(`SPEC '${id}' não encontrada em docs/{active,future,archive,discard}/`);
+  return { blocking, explain };
 }
 
-// maskFences: cópia das linhas onde conteúdo DENTRO de ``` ```/~~~ e de comentários HTML multi-linha vira ''.
-// PRESERVA índices (≠ stripFences, que remove texto): o parser decide sobre a máscara, mas check/verify
-// reescrevem a linha ORIGINAL pelo índice. Sem isso, `# comentário` num exemplo bash dentro do main.md
-// encerrava a seção de critérios e escondia critério aberto do close/archive/lint (bypass do R.6.2).
-function maskFences(lines) {
-  const out = [...lines];
-  let inFence = false, inHtml = false;
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
-    if (inFence) { out[i] = ''; if (/^\s*(```|~~~)/.test(l)) inFence = false; continue; }
-    if (inHtml) { out[i] = ''; if (l.includes('-->')) inHtml = false; continue; }
-    if (/^\s*(```|~~~)/.test(l)) { out[i] = ''; inFence = true; continue; }
-    if (l.includes('<!--') && !l.includes('-->')) { out[i] = ''; inHtml = true; }
+// ───────────────────────────────────────────── desafio: quebrar o código de propósito e ver se algum teste percebe
+
+const HASH_COMMENTS = /\.(?:py|rb|sh|ya?ml|ex|exs|r)$/;
+const SOURCE = /\.(?:[cm]?[jt]sx?|py|go|rs|rb|php|java|kt|kts|swift|cs|dart|scala|ex|exs|vue|svelte)$/;
+/** Arquivos que apagam dados ou rodam processos ficam de fora: uma condição trocada ali poderia causar dano de verdade. */
+const DANGEROUS = /\b(?:rm|rmSync|rmdir|rmdirSync|unlink|unlinkSync|rimraf|rmtree|child_process|execSync|spawnSync|subprocess|os\.remove|os\.system|ProcessBuilder|RemoveAll|remove_dir_all|deleteRecursively|deleteMany|destroyAll)\b|\bDROP (?:TABLE|DATABASE)\b|\bTRUNCATE\b|\bDELETE FROM\b/i;
+
+/** Troca textos e comentários por espaços, mantendo as posições: só o código é quebrado. */
+export function maskLiterals(text, hashComments = false) {
+  const OPEN = [['"""', 'tripla'], ["'''", 'tripla'], ['/*', 'bloco'], ['//', 'linha'], ...(hashComments ? [['#', 'linha']] : []), ['"', '"'], ["'", "'"], ['`', '`']];
+  const CLOSE = { tripla: ['"""', "'''"], bloco: ['*/'], linha: [], '"': ['"'], "'": ["'"], '`': ['`'] };
+  const blank = (part) => part.replace(/[^\n]/g, ' ');
+  let out = '';
+  let state = null;
+  let index = 0;
+  while (index < text.length) {
+    let size = 1;
+    if (text[index] === '\n') {
+      if (['linha', '"', "'"].includes(state)) state = null;
+      out += '\n';
+    } else if (state === null) {
+      const [mark, next] = OPEN.find(([start]) => text.startsWith(start, index)) ?? [];
+      if (mark) {
+        state = next;
+        size = mark.length;
+      }
+      out += mark ? blank(mark) : text[index];
+    } else {
+      const end = CLOSE[state].find((mark) => text.startsWith(mark, index));
+      if (end) state = null;
+      size = end ? end.length : text[index] === '\\' && !['linha', 'bloco'].includes(state) ? 2 : 1;
+      out += blank(text.slice(index, index + size));
+    }
+    index += size;
   }
   return out;
 }
-function parseMain(txt) {
-  const lines = norm(txt).split('\n');
-  const masked = maskFences(lines);
-  const fields = {};
-  for (const l of masked) {
-    const m = /^\*\*([^*]+):\*\*\s*(.*)$/.exec(l);
-    if (m && !(m[1].trim() in fields)) fields[m[1].trim()] = m[2].trim();
-  }
-  const sections = [];
-  masked.forEach((l, i) => {
-    const m = /^(#{1,6})\s+(.*)$/.exec(l);
-    if (m) sections.push({ level: m[1].length, title: m[2].trim(), line: i });
-  });
-  return { fields, sections, lines, masked, raw: txt };
-}
-function sectionRange(pm, pred) {
-  for (let i = 0; i < pm.sections.length; i++) {
-    const s = pm.sections[i];
-    if (s.level === 2 && pred(s.title)) {
-      let end = pm.lines.length;
-      for (let j = i + 1; j < pm.sections.length; j++) {
-        if (pm.sections[j].level <= 2) { end = pm.sections[j].line; break; }
-      }
-      return [s.line, end];
-    }
-  }
-  return null;
-}
-const isCritTitle = (t) => /^crit[ée]rios? de aceite/i.test(t);
-function getCriteria(pm) {
-  const r = sectionRange(pm, isCritTitle);
-  if (!r) return null;
-  const outArr = [];
-  const scan = pm.masked || pm.lines; // máscara: checkbox de EXEMPLO dentro de fence não é critério
-  for (let i = r[0] + 1; i < r[1]; i++) {
-    const m = /^\s*-\s*\[( |x|X)\]\s*(.*)$/.exec(scan[i]);
-    if (m) outArr.push({ line: i, checked: m[1].toLowerCase() === 'x', text: m[2], raw: pm.lines[i] });
-  }
-  return outArr;
-}
-const hasTs = (l) => TS_RE.test(l);
-const hasCommitEv = (l) => /commit\s*`[^`]+`/.test(l);
-const hasVerifyTag = (l) => /\bverify:/.test(l);
-const hasEvidenceTag = (l) => /\bevidence:/.test(l);
-const ACEITO_RE = /\[aceito-incompleto:\s*"[^"]+"\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]/;
 
-function setField(txt, name, value) {
-  const re = new RegExp(`^\\*\\*${escRe(name)}:\\*\\*.*$`, 'm');
-  if (re.test(txt)) return txt.replace(re, `**${name}:** ${value}`);
-  return txt.replace(/^(\*\*Status:\*\*.*)$/m, `$1\n**${name}:** ${value}`);
-}
-
-// ---------------------------------------------------------------- templates
-
-function makeMain(o) {
-  // D1 — critério scaffoldado por porte: P sem slot verify: (evidência via `check`); M/G mantêm verify:
-  const porte = String(o.porte || 'M').toUpperCase();
-  const critScaffold = porte === 'P'
-    ? '<!-- P: feche com: node scripts/specctl.mjs check <id> <n> -->\n- [ ] <critério binário e verificável>'
-    : '- [ ] <critério binário e verificável> | verify: `<comando>`';
-  return `# SPEC-${o.idTs}: ${o.title}
-
-**Status:** ${o.status}
-**Porte:** ${o.porte}
-**Owner:** ${o.owner}
-**Criada:** ${o.criada}
-**Ativada:** ${o.ativada}
-**Concluída:** —
-**Pausada em:** —
-**Commit final:** —
-**Keywords:** ${o.keywords}
-**Features:** ${o.features}
-**Branch:** ${o.branch}
-**Programa:** ${o.programa}
-**Workspace:** ${o.workspace}
-**Origem:** ${o.origem}
-**Resumo:** ${o.resumo}
-
-## Objetivo
-
-<2-3 frases: o quê e por quê.>
-
-## Escopo
-
-**DENTRO:**
-- <item>
-
-**FORA:**
-- <item>
-
-## Invariantes
-
-<!-- propriedades que valem SEMPRE (antes/durante/depois) — linhas-vermelhas que QUALQUER mudança futura pode violar; distintas dos critérios (que checam o estado final). Estilo SEMPRE/NUNCA. P trivial: "—" -->
-- SEMPRE/NUNCA <propriedade que não pode ser violada>
-
-## Implementação
-
-<abordagem em alto nível; porte G: o detalhe fino vai em techspec.md>
-
-### Modelo de dados
-
-<!-- entidades/campos novos ou tocados (schema, tabelas, tipos); "—" se não há mudança de dados -->
-| Entidade | Campos / mudança |
-|---|---|
-| <Entidade> | <campos> |
-
-<!-- Alternativas (M/G): abordagens consideradas e REJEITADAS + porquê — evita reabrir becos sem saída. Decisão irreversível (porta de mão-única): marque [irreversível] p/ sinalizar mais escrutínio. -->
-
-## Riscos
-
-<!-- riscos técnicos/de segurança + mitigação (contrato estável — NÃO é progresso; decisões/fases vão no journal); P trivial: "—" -->
-- <risco> — mitigação: <como>
-
-## Sinais de sucesso
-
-<!-- como saberemos que a SPEC cumpriu o PROPÓSITO (não só a corretude dos critérios) — métrica/sinal observável; P: 1 linha -->
-- <resultado observável que indica que valeu>
-
-## Critério de aceite
-
-${critScaffold}
-`;
-}
-function makeJournal(idTs, nowStr) {
-  return `# Journal — SPEC-${idTs}
-
-## SNAPSHOT (sobrescrever — DEVE caber nas primeiras 60 linhas do arquivo)
-
-**Última atualização:** ${nowStr}
-**Onde tô:** início — nada feito ainda
-**Próximo passo:** <primeiro passo concreto>
-**Última decisão:** —
-**Bloqueio atual:** nenhum
-**Se retomar, ler:** main.md desta SPEC
-
-### Fases
-| # | Descrição | Status | Atualizado |
-|---|---|---|---|
-| 1 | <fase> | pendente | ${nowStr} |
-
-### Fatos confirmados / Inferências prováveis / Dúvidas em aberto
-<!-- anti-alucinação por estrutura: separe o que é SABIDO (verificado no código/teste) do que é CHUTE (inferido) do que está EM ABERTO. Nunca trate inferência como fato. -->
-- fato:
-- inferência:
-- dúvida:
-
-### Respostas-chave do usuário
-
-### Tentativas que falharam
-
-### Arquivos tocados
-
-### Onde parei
-
-### Sessões (máx 5 linhas + 1 agregada)
-
-## LOG (append-only — NUNCA editar entradas antigas)
-<!-- tipos: ${LOG_TYPES.join(' ')} | entrada nova: specctl log -->
-`;
-}
-function makeClaim(o) {
-  return `# Claim — ${o.id}
-
-**SPEC:** ${o.id}
-**Título:** ${o.title}
-**Owner:** ${o.owner}
-**Branch:** ${o.branch}
-**Base:** ${o.base || '—'}
-**Features:** ${o.features}
-**Ativada em:** ${o.ativada}
-`;
-}
-function appendLog(specDir, tipo, titulo, body = '') {
-  const jp = P(specDir, 'journal.md');
-  const idTs = path.basename(specDir).slice(5, 18);
-  let txt = exists(jp) ? read(jp) : makeJournal(idTs, now());
-  txt = txt.replace(/^\*\*Última atualização:\*\*.*$/m, `**Última atualização:** ${now()}`);
-  if (!txt.endsWith('\n')) txt += '\n';
-  const heading = `## ${now()} — [${tipo}] ${titulo}`;
-  txt += `\n${heading}\n`;
-  if (body) txt += `\n${body}\n`;
-  writeFile(jp, txt);
-  return heading;
-}
-function claimPath(root, id) { return P(root, 'docs', 'claims', `${id}.md`); }
-function removeClaim(root, id) { const p = claimPath(root, id); if (exists(p)) fs.unlinkSync(p); }
-function moveSpec(spec, root, toPhase) {
-  const dst = P(root, 'docs', toPhase, spec.id);
-  fs.mkdirSync(path.dirname(dst), { recursive: true });
-  try { fs.renameSync(spec.dir, dst); }
-  catch { fs.cpSync(spec.dir, dst, { recursive: true }); fs.rmSync(spec.dir, { recursive: true, force: true }); }
-  ensureGitkeeps(root); // a pasta de origem pode ter ficado vazia — mantém o .gitkeep p/ sobreviver a checkout fresco
-  return dst;
-}
-
-const REQUIRED_DIRS = ['features', 'active', 'future', 'archive', 'discard', 'claims', 'programs'];
-// git não versiona pasta vazia: uma pasta obrigatória vazia (ex.: docs/active/ na main) some num checkout fresco
-// e o lint falha "pasta obrigatória ausente". ensureGitkeeps mantém um .gitkeep em toda obrigatória que ficou vazia.
-// Idempotente; chamado no init, em toda movimentação de SPEC (moveSpec) e na regeneração de índices (cmdIndex).
-function ensureGitkeeps(root) {
-  for (const d of REQUIRED_DIRS) {
-    const dp = P(root, 'docs', d);
-    if (!isDir(dp)) fs.mkdirSync(dp, { recursive: true });
-    const hasContent = fs.readdirSync(dp).some((e) => e !== '.gitkeep');
-    if (!hasContent && !exists(P(dp, '.gitkeep'))) writeFile(P(dp, '.gitkeep'), '');
-  }
-}
-
-// ---------------------------------------------------------------- comandos de ciclo de vida
-
-function cmdInit(flags) {
-  const root = findRoot(process.cwd()) || process.cwd();
-  const manPath = P(root, 'docs', '.spec-system.json');
-  if (exists(manPath) && !flags.force) die(`já instalado (${relOf(root, manPath)}) — use --force para regravar o manifesto`);
-  for (const d of REQUIRED_DIRS) fs.mkdirSync(P(root, 'docs', d), { recursive: true });
-  ensureGitkeeps(root);
-  fs.mkdirSync(P(root, '.scratch'), { recursive: true });
-  let prev = {};
-  if (exists(manPath)) { try { prev = JSON.parse(read(manPath)); } catch { prev = {}; } }
-  const man = {
-    schema: SCHEMA,
-    template_revision: VERSION,
-    installed_at: now(),
-    policy: prev.policy || 'standard',
-    interop: prev.interop || 'none',
-    team: prev.team || 'solo',
-    product: prev.product ?? null,
-    commands: { test: '', typecheck: '', lint: '', dev: '', e2e: '', ...(prev.commands || {}) },
-  };
-  writeFile(manPath, JSON.stringify(man, null, 2) + '\n');
-  const giPath = P(root, '.gitignore');
-  const gi = readSafe(giPath);
-  const giLines = gi.split(/\r?\n/);
-  let giOut = gi;
-  for (const line of ['docs/active/**/tmp/', '.scratch/']) {
-    if (!giLines.includes(line)) giOut = (giOut && !giOut.endsWith('\n') ? giOut + '\n' : giOut) + line + '\n';
-  }
-  if (giOut !== gi) writeFile(giPath, giOut);
-  // stubs mínimos (não sobrescreve conteúdo instalado pela skill/usuário)
-  const taxPath = P(root, 'docs', 'TAXONOMY.md');
-  if (!exists(taxPath)) writeFile(taxPath, `# TAXONOMY.md — vocabulário canônico de áreas
-
-> Orçamento-alvo: ≤1.600 bytes. Toda feature de \`docs/features/\` DEVE corresponder a uma área daqui (R.4).
-> Área nova = confirmação explícita do usuário (R.13). Namespaces com \`/\` (ex.: \`api/auth\`).
-> Formato por linha: \`- <area> — definição 1 linha (aliases proibidos: x→area)\`
-
-## Áreas
-
-<!-- Exemplos — remova ao preencher:
-- api/auth — autenticação e sessão do backend (aliases proibidos: login→api/auth, sso→api/auth)
-- web/checkout — fluxo de compra no frontend (aliases proibidos: carrinho→web/checkout)
-- infra/ci — pipelines de build, teste e deploy (aliases proibidos: actions→infra/ci, gha→infra/ci)
--->
-`);
-  const constPath = P(root, 'docs', 'CONSTITUTION.md');
-  if (!exists(constPath)) writeFile(constPath, `# CONSTITUTION.md — princípios do projeto
-
-> Orçamento-alvo: ≤2.400 bytes. Princípios INEGOCIÁVEIS que valem para TODA SPEC.
-> Entrada nova = decisão humana explícita. Gotcha citado por ≥3 SPECs pode ser promovido para cá no fechamento (docs/rules/lifecycle.md).
-> Formato: \`- P-<n> — princípio em 1-2 linhas (origem, YYYY-MM-DD)\`
-
-## Princípios
-
-<!-- Exemplos — remova ao preencher:
-- P-1 — Toda migração de banco é reversível; PR sem rollback não mergeia (bootstrap, 2026-07-02)
-- P-2 — Nenhum segredo em código ou docs; usar env vars e \`<REDACTED:tipo>\` (R.15) (bootstrap, 2026-07-02)
-- P-3 — API pública versionada: breaking change exige /v<n+1> (SPEC-20260702-1010-api-v2, 2026-07-02)
--->
-`);
-  const roadmapPath = P(root, 'docs', 'ROADMAP.md');
-  if (!exists(roadmapPath)) writeFile(roadmapPath, `# ROADMAP — ordem de execução do backlog avulso
-
-> Priorização humana das SPECs future SEM programa. Editado por PR dedicado (single-writer).
-> SPECs de programa NÃO entram aqui — a ordem delas vem do grafo (docs/programs/).
-
-<!-- Exemplo — substitua pela ordem real (uma SPEC por linha):
-1. SPEC-20260702-1010-custom-hostnames
-2. SPEC-20260703-0930-audit-log
--->
-`);
-  // INDEX.md/ARCHIVE-INDEX.md/PROGRAMS.md nascem GERADOS — lint pós-init passa limpo (equivalente a `specctl index` quiet)
-  cmdIndex({ quiet: true });
-  out(`init ok — estrutura docs/, manifesto (${SCHEMA}), índices gerados e .gitignore em ${root}`);
-}
-
-function cmdNew(pos, flags) {
-  const root = requireRoot();
-  const slug = pos[0];
-  if (!slug) die('uso: specctl new <slug> [--future] [--porte P|M|G] [--owner @x] [--features a,b] [--program p] [--workspace w]');
-  if (!/^[a-z0-9][a-z0-9-]{0,48}$/.test(slug)) die(`slug inválido '${slug}' — use kebab-case [a-z0-9-]`);
-  const porte = String(flags.porte || 'M').toUpperCase();
-  if (!['P', 'M', 'G'].includes(porte)) die(`Porte inválido '${flags.porte}' — use P | M | G`);
-  const future = !!flags.future;
-  const branch = currentBranch(root);
-  if (!future && isProtectedBranch(branch, root)) {
-    die(`R.2: SPEC ativa é proibida na branch protegida '${branch}' (${protectedBranches(root).join('/')}) — trabalho vive sempre em branch própria. Caminho correto: git checkout -b feature/${slug} e rode o comando lá — ou --future para rascunho em docs/future/.`);
-  }
-  const { date, time } = nowIdParts();
-  const id = `SPEC-${date}-${time}-${slug}`;
-  const idTs = `${date}-${time}`;
-  const phase = future ? 'future' : 'active';
-  const dir = P(root, 'docs', phase, id);
-  if (exists(dir)) die(`já existe: ${relOf(root, dir)}`);
-  let owner = flags.owner;
-  if (!owner) {
-    const un = gitTry(['config', 'user.name'], root);
-    owner = un ? '@' + un.toLowerCase().replace(/\s+/g, '-') : '@owner';
-  }
-  const title = slug.replace(/-/g, ' ');
-  const mainTxt = makeMain({
-    idTs, title,
-    status: future ? 'draft' : 'active',
-    porte, owner,
-    criada: now(),
-    ativada: future ? '—' : now(),
-    keywords: splitList(flags.features).join(', ') || slug.replace(/-/g, ', '),
-    features: flags.features ? splitList(flags.features).join(', ') : '—',
-    branch: future ? '—' : (branch || '—'),
-    programa: flags.program || '—',
-    workspace: flags.workspace || '—',
-    origem: `usuário em ${now()}`,
-    resumo: '<1 frase sobre o que entrega e por quê>',
-  });
-  writeFile(P(dir, 'main.md'), mainTxt);
-  if (!future) {
-    const base = flags.base || detectBaseBranch(root, branch);
-    writeFile(P(dir, 'journal.md'), makeJournal(idTs, now()));
-    appendLog(dir, 'ativação', `SPEC criada e ativada (${owner}, branch ${branch || '—'}, base ${base})`);
-    writeFile(claimPath(root, id), makeClaim({ id, title, owner, branch: branch || '—', base, features: flags.features ? splitList(flags.features).join(', ') : '—', ativada: now() }));
-  }
-  out(`criada ${relOf(root, dir)} (${future ? 'rascunho em future/ — status draft' : 'ativa — claim registrado'})`);
-  if (future) out(`ative com: node scripts/specctl.mjs activate ${id}`);
-  out('preencha Objetivo/Escopo/Critério de aceite em main.md — formatos: docs/rules/formats.md');
-  out(JIT_FACTS); // C2 — bloco estável (≤900B, sem NOW): permitido SÓ em new/activate/close--dry
-}
-
-function cmdActivate(pos, flags) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  if (spec.phase !== 'future') die(`activate: ${spec.id} está em ${spec.phase}/ — só rascunhos em future/ podem ser ativados (pausadas: use resume)`);
-  const pm = parseMain(read(P(spec.dir, 'main.md')));
-  if (pm.fields.Status === 'paused') die(`${spec.id} está pausada — caminho correto: node scripts/specctl.mjs resume ${spec.id}`);
-  const branch = flags.branch || currentBranch(root);
-  if (isProtectedBranch(branch, root)) die(`R.2: não ative SPEC na branch protegida '${branch}' (${protectedBranches(root).join('/')}). Caminho correto: git checkout -b feature/<slug> e rode activate lá.`);
-  const base = flags.base || detectBaseBranch(root, branch); // branch de onde a feature saiu — usada no fechamento (merge/checkout)
-  let txt = read(P(spec.dir, 'main.md'));
-  txt = setField(txt, 'Status', 'active');
-  if ((pm.fields['Ativada'] || '—') === '—') txt = setField(txt, 'Ativada', now());
-  txt = setField(txt, 'Branch', branch || '—');
-  writeFile(P(spec.dir, 'main.md'), txt);
-  const dst = moveSpec(spec, root, 'active');
-  appendLog(dst, 'ativação', `SPEC ativada (branch ${branch || '—'}, base ${base})`);
-  const pm2 = parseMain(read(P(dst, 'main.md')));
-  writeFile(claimPath(root, spec.id), makeClaim({
-    id: spec.id,
-    title: (pm2.lines[0] || '').replace(/^#\s*[^:]*:\s*/, '') || spec.id,
-    owner: pm2.fields.Owner || '@owner',
-    branch: branch || '—',
-    base,
-    features: pm2.fields.Features || '—',
-    ativada: now(),
-  }));
-  out(`ativada: docs/active/${spec.id} (claim: docs/claims/${spec.id}.md)`);
-  // team: multi — o claim precisa correr NA FRENTE do trabalho (visibilidade p/ os outros devs, R.11/team.md)
-  if (manifest(root).team === 'multi') {
-    out(`— team: multi — PUBLIQUE o claim na ${base} agora (PR trivial, diff só do claim):`);
-    out(`  git checkout -b claim/${spec.id} ${base}`);
-    out(`  git checkout ${branch || '<branch>'} -- docs/claims/${spec.id}.md`);
-    out(`  git commit -m "docs: claim ${spec.id} (R.11)" && git push -u origin claim/${spec.id}`);
-    out(`  abra o PR para ${base} (auto-merge se permitido) e volte: git checkout ${branch || '<branch>'}`);
-  }
-  out(JIT_FACTS); // C2 — bloco estável (≤900B, sem NOW): permitido SÓ em new/activate/close--dry
-}
-
-function cmdPause(pos, flags) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  if (spec.phase !== 'active') die(`pause: ${spec.id} está em ${spec.phase}/ — só SPECs ativas podem ser pausadas`);
-  const motivo = flags.motivo;
-  if (!motivo) die('pause exige --motivo "..." (R.5: pausa preserva contexto com motivo)');
-  let txt = read(P(spec.dir, 'main.md'));
-  txt = setField(txt, 'Status', 'paused');
-  txt = setField(txt, 'Pausada em', `${now()} — ${motivo}`);
-  writeFile(P(spec.dir, 'main.md'), txt);
-  appendLog(spec.dir, 'nota', `Pausada: ${motivo}`);
-  const dst = moveSpec(spec, root, 'future');
-  removeClaim(root, spec.id);
-  out(`pausada: docs/future/${spec.id} (claim removido). Retome com: node scripts/specctl.mjs resume ${spec.id}`);
-  void dst;
-}
-
-function cmdResume(pos) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  if (spec.phase !== 'future') die(`resume: ${spec.id} está em ${spec.phase}/ — só pausadas em future/ podem ser retomadas`);
-  const pm = parseMain(read(P(spec.dir, 'main.md')));
-  if (pm.fields.Status !== 'paused') die(`${spec.id} tem status '${pm.fields.Status}' — rascunhos usam: node scripts/specctl.mjs activate ${spec.id}`);
-  const branch = currentBranch(root);
-  if (isProtectedBranch(branch, root)) die(`R.2: não retome SPEC na branch protegida '${branch}' (${protectedBranches(root).join('/')}). Caminho correto: git checkout -b feature/<slug> e rode resume lá.`);
-  let txt = read(P(spec.dir, 'main.md'));
-  txt = setField(txt, 'Status', 'active');
-  if (/^\*\*Reativada em:\*\*/m.test(txt)) txt = setField(txt, 'Reativada em', now());
-  else txt = txt.replace(/^(\*\*Pausada em:\*\*.*)$/m, `$1\n**Reativada em:** ${now()}`);
-  txt = setField(txt, 'Branch', branch || '—');
-  writeFile(P(spec.dir, 'main.md'), txt);
-  const dst = moveSpec(spec, root, 'active');
-  appendLog(dst, 'unblock', 'Retomada (resume)');
-  const pm2 = parseMain(read(P(dst, 'main.md')));
-  writeFile(claimPath(root, spec.id), makeClaim({
-    id: spec.id,
-    title: (pm2.lines[0] || '').replace(/^#\s*[^:]*:\s*/, '') || spec.id,
-    owner: pm2.fields.Owner || '@owner',
-    branch: branch || '—',
-    features: pm2.fields.Features || '—',
-    ativada: now(),
-  }));
-  out(`retomada: docs/active/${spec.id} (claim recriado)`);
-}
-
-// reopen: rota mecânica da "Aplicação imediata" do R.6.2 (lifecycle §5.1) — SPEC arquivada com pendência
-// real volta para active/ SEM mover pastas à mão. Exige --motivo (vai ao LOG; a reabertura fica auditável).
-function cmdReopen(pos, flags) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  if (spec.phase !== 'archive') die(`reopen: ${spec.id} está em ${spec.phase}/ — só SPECs arquivadas reabrem (pausada: resume; descartada não reabre, crie SPEC nova citando-a)`);
-  const motivo = flags.motivo;
-  if (!motivo) die('reopen exige --motivo "..." (por que o fechamento foi indevido — ex.: critério aceito sem autorização R.6.2)');
-  const branch = currentBranch(root);
-  if (isProtectedBranch(branch, root)) die(`R.2: não reabra SPEC na branch protegida '${branch}' (${protectedBranches(root).join('/')}). Caminho correto: git checkout -b feature/<slug> e rode reopen lá.`);
-  let txt = read(P(spec.dir, 'main.md'));
-  txt = setField(txt, 'Status', 'active');
-  if (/^\*\*Reaberta em:\*\*/m.test(txt)) txt = setField(txt, 'Reaberta em', `${now()} — ${motivo}`);
-  else txt = txt.replace(/^(\*\*Criada:\*\*.*)$/m, `$1\n**Reaberta em:** ${now()} — ${motivo}`);
-  writeFile(P(spec.dir, 'main.md'), txt);
-  const dst = moveSpec(spec, root, 'active');
-  appendLog(dst, 'nota', `Reabertura (reopen): ${motivo}`);
-  const pm2 = parseMain(read(P(dst, 'main.md')));
-  writeFile(claimPath(root, spec.id), makeClaim({
-    id: spec.id,
-    title: (pm2.lines[0] || '').replace(/^#\s*[^:]*:\s*/, '') || spec.id,
-    owner: pm2.fields.Owner || '@owner',
-    branch: branch || '—',
-    features: pm2.fields.Features || '—',
-    ativada: now(),
-  }));
-  cmdIndex({ quiet: true });
-  out(`reaberta: docs/active/${spec.id} (claim recriado, INDEX regenerado)`);
-  out(`complete o trabalho e feche de novo: node scripts/specctl.mjs close ${spec.id} --dry`);
-}
-
-function featureConcludedOk(root, feat, id) {
-  const fp = P(root, 'docs', 'features', ...feat.split('/')) + '.md';
-  if (!exists(fp)) return { ok: false, why: `docs/features/${feat}.md inexistente (R.7)` };
-  const txt = stripFences(read(fp)); // fences fora: SPEC-id de EXEMPLO num bloco de código não prova R.7
-  const pref = idPrefix(id);
-  const m = /###\s+Conclu[íi]das([\s\S]*?)(?=\n#{2,3}\s|$)/.exec(txt);
-  const scope = m ? m[1] : txt;
-  if (!scope.includes(pref)) return { ok: false, why: `R.7: adicione ${pref} em '### Concluídas' de docs/features/${feat}.md (validação por CONTEÚDO)` };
-  return { ok: true };
-}
-
-function cmdArchive(pos) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  if (spec.phase !== 'active') die(`archive: ${spec.id} está em ${spec.phase}/ — só SPECs ativas são arquivadas (rascunho abandonado: discard)`);
-  const mainPath = P(spec.dir, 'main.md');
-  const pm = parseMain(read(mainPath));
-  const pend = [];
-  const crit = getCriteria(pm);
-  if (!crit || !crit.length) pend.push('seção "## Critério de aceite" sem checkboxes — contrato R.6.2 vazio');
-  else for (const c of crit) {
-    if (!c.checked && !ACEITO_RE.test(c.raw)) {
-      pend.push(`critério aberto sem marcador [aceito-incompleto: "citação literal do usuário" YYYY-MM-DD HH:MM]: "${truncate(c.text, 70)}" (R.6.2 — só o USUÁRIO aceita incompleto)`);
-    }
-    if (c.checked && !hasTs(c.raw)) pend.push(`checkbox [x] sem timestamp: "${truncate(c.text, 70)}" (R.6)`);
-  }
-  const dgp = P(spec.dir, 'digest.md');
-  if (!exists(dgp)) pend.push('digest.md ausente — obrigatório no fechamento (≤2.000 bytes; ver docs/rules/lifecycle.md)');
-  else {
-    const db = digestMeasure(read(dgp));
-    if (db > 2000) pend.push(`digest.md com ${db}B > 2000B (R.16) — re-gere dentro do cap: node scripts/specctl.mjs digest ${spec.id} --fix`);
-  }
-  const jp = P(spec.dir, 'journal.md');
-  if (!exists(jp)) pend.push('journal.md ausente');
-  else {
-    const jtxt = read(jp);
-    if (!/^## \d{4}-\d{2}-\d{2} \d{2}:\d{2} — (?:\[MARCO\] )?\[conclusão\]/m.test(jtxt)) pend.push('entrada [conclusão] ausente no LOG do journal');
-    // SNAPSHOT ainda com placeholders do template = não reflete a conclusão (e o digest gerado herdaria o lixo)
-    const snapEnd = jtxt.search(/^## LOG\b/m);
-    const snap = snapEnd >= 0 ? jtxt.slice(0, snapEnd) : jtxt;
-    if (SNAP_PLACEHOLDER.test(snap)) pend.push('SNAPSHOT ainda com placeholders do template ("Onde tô/Próximo passo/Fase" não preenchidos) — sobrescreva o SNAPSHOT do journal refletindo a conclusão antes de fechar');
-  }
-  if ((pm.fields['Commit final'] || '—').trim() === '—') pend.push('**Commit final:** não preenchido (R.6.1)');
-  const feats = splitList(pm.fields.Features || '');
-  if (!feats.length) pend.push('**Features:** vazio — R.4/R.7 exigem vínculo a feature');
-  for (const f of feats) {
-    const r = featureConcludedOk(root, f, spec.id);
-    if (!r.ok) pend.push(r.why);
-  }
-  if (pend.length) {
-    process.stderr.write(`archive BLOQUEADO — ${pend.length} pendência(s) em ${spec.id}:\n`);
-    for (const p of pend) process.stderr.write(`  - ${p}\n`);
-    process.exit(1);
-  }
-  archiveApply(root, spec);
-  out(`arquivada: docs/archive/${spec.id} (claim removido, INDEX regenerado)`);
-}
-
-// cauda de fechamento (compartilhada por archive e close): estampa Status/Concluída,
-// move p/ archive/ (ÚLTIMO ato mutador) e regenera índices (pós-move só index — idempotente)
-function archiveApply(root, spec) {
-  const mainPath = P(spec.dir, 'main.md');
-  const pm = parseMain(read(mainPath));
-  let txt = read(mainPath);
-  txt = setField(txt, 'Status', 'done');
-  if ((pm.fields['Concluída'] || '—') === '—') txt = setField(txt, 'Concluída', now());
-  writeFile(mainPath, txt);
-  const dst = moveSpec(spec, root, 'archive');
-  removeClaim(root, spec.id);
-  cmdIndex({ quiet: true });
-  return dst;
-}
-
-function cmdDiscard(pos, flags) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  if (spec.phase !== 'active' && spec.phase !== 'future') die(`discard: ${spec.id} está em ${spec.phase}/ — nada a descartar`);
-  const motivo = flags.motivo;
-  if (!motivo) die('discard exige --motivo "..." (R.5: descarte preserva aprendizado com justificativa)');
-  const mainPath = P(spec.dir, 'main.md');
-  let txt = read(mainPath);
-  if (!txt.includes('## Justificativa de descarte')) {
-    if (!txt.endsWith('\n')) txt += '\n';
-    txt += `\n## Justificativa de descarte\n\n${motivo} (${now()})\n`;
-  }
-  txt = setField(txt, 'Status', 'discarded');
-  writeFile(mainPath, txt);
-  appendLog(spec.dir, 'conclusão', `Descartada: ${motivo}`);
-  // digest gerado AUTOMÁTICO (paridade com o close — nunca conte bytes à mão); refine depois via digest <id> --stdin
-  const dgPath = P(spec.dir, 'digest.md');
-  let dgNote = 'digest preservado';
-  if (!exists(dgPath) || digestMeasure(read(dgPath)) > 2000) {
-    writeFile(dgPath, genDigest(root, spec, { concluida: now() }));
-    dgNote = `digest gerado (${digestMeasure(read(dgPath))}B)`;
-  }
-  moveSpec(spec, root, 'discard');
-  removeClaim(root, spec.id);
-  cmdIndex({ quiet: true });
-  out(`descartada: docs/discard/${spec.id} (justificativa + ${dgNote}, INDEX regenerado)`);
-  out(`lições/gotchas: refine o digest se preciso — node scripts/specctl.mjs digest ${spec.id} --stdin`);
-}
-
-// ---------------------------------------------------------------- features / taxonomy / index
-
-function featureFiles(root) {
-  const base = P(root, 'docs', 'features');
-  return walkFiles(base, { exts: ['.md'] })
-    .filter((f) => !f.endsWith('.history.md'))
-    .map((f) => ({ path: f, area: relOf(base, f).replace(/\.md$/, '') }));
-}
-function parseFeature(txt) {
-  const t = norm(txt);
-  const lines = t.split('\n');
-  const kw = (/^\*\*Keywords:\*\*\s*(.*)$/m.exec(t) || [])[1] || '';
-  const resumo = (/^\*\*Resumo:\*\*\s*(.*)$/m.exec(t) || [])[1] || '';
-  const paths = [];
-  const ai = lines.findIndex((l) => /^\*\*Arquivos principais:\*\*/.test(l));
-  if (ai >= 0) {
-    for (let i = ai + 1; i < lines.length; i++) {
-      const m = /^\s+-\s+(.+)$/.exec(lines[i]) || /^-\s+(.+)$/.exec(lines[i]);
-      if (m) paths.push(m[1].trim().replace(/^`|`$/g, ''));
-      else break;
-    }
-  }
-  return { kw, resumo, paths };
-}
-function parseTaxonomy(root) {
-  const p = P(root, 'docs', 'TAXONOMY.md');
-  if (!exists(p)) return null;
-  const set = new Set();
-  // comentários HTML (exemplos dos stubs) e fenced code NÃO entram no vocabulário
-  for (const m of stripFences(norm(read(p))).matchAll(/^-\s+(\S+)\s+—/gm)) set.add(m[1]);
-  return set;
-}
-const cleanCell = (s) => (s || '').replace(/\|/g, '/').trim() || '—';
-
-function genIndex(root) {
-  const feats = featureFiles(root)
-    .map((f) => ({ area: f.area, ...parseFeature(readSafe(f.path)) }))
-    .sort((a, b) => (a.area < b.area ? -1 : 1));
-  let s = `# INDEX\n\n${GERADO_MARK}\n\n`;
-  if (!feats.length) return s + '_Sem features ainda._\n';
-  const groups = new Map();
-  for (const f of feats) {
-    const ns = f.area.includes('/') ? f.area.split('/')[0] : 'geral';
-    if (!groups.has(ns)) groups.set(ns, []);
-    groups.get(ns).push(f);
-  }
-  for (const ns of [...groups.keys()].sort()) {
-    s += `## ${ns}\n\n`;
-    for (const f of groups.get(ns)) {
-      // INDEX é mapa de roteamento (nome → keywords → feature); resumo/paths vivem na feature.
-      const kw = (f.kw || '').split(',').slice(0, 6).join(',').trim() || '(sem keywords)';
-      s += `- **${f.area}** — ${truncate(kw, 90)}\n`;
-    }
-    s += '\n';
-  }
-  return s.replace(/\n+$/, '\n');
-}
-function genArchiveIndex(root) {
-  const rows = [];
-  for (const spec of listSpecs(root).filter((x) => x.phase === 'archive' || x.phase === 'discard').sort((a, b) => (a.id < b.id ? -1 : 1))) {
-    const pm = parseMain(readSafe(P(spec.dir, 'main.md')));
-    const status = pm.fields.Status || (spec.phase === 'archive' ? 'done' : 'discarded');
-    rows.push(`${spec.id} | ${cleanCell(status)} | ${cleanCell(pm.fields.Features)} | ${cleanCell(pm.fields.Keywords)} | ${cleanCell(pm.fields.Resumo)}`);
-  }
-  let s = `# ARCHIVE-INDEX\n\n${GERADO_MARK}\n\n`;
-  s += rows.length ? rows.join('\n') + '\n' : '_Vazio._\n';
-  return s;
-}
-// DEFERRED: índice vivo do que foi deixado para depois COM autorização (R.6.2) — os marcadores
-// [aceito-incompleto] ficam espalhados nos mains (inclusive arquivados, que o guard N3 protege);
-// este índice gerado os torna visíveis sem abrir archive. Deferral sem citação não existe (R.6.2).
-function genDeferred(root) {
-  const rows = [];
-  const CITE_RE = /\[aceito-incompleto:\s*"([^"]+)"\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\]/;
-  for (const spec of listSpecs(root).sort((a, b) => (a.id < b.id ? -1 : 1))) {
-    const pm = parseMain(readSafe(P(spec.dir, 'main.md')));
-    for (const c of getCriteria(pm) || []) {
-      const m = CITE_RE.exec(c.raw);
-      if (!m) continue;
-      const critTxt = c.text.replace(CITE_RE, '').replace(/\s*\|\s*verify:.*$/, '').trim();
-      rows.push(`- ${spec.id} (${spec.phase}) | ${cleanCell(truncate(critTxt, 90))} | "${truncate(m[1], 70)}" ${m[2]}`);
-    }
-  }
-  let s = `# DEFERRED — deixado para depois com autorização (R.6.2)\n\n${GERADO_MARK}\n\n`;
-  s += rows.length
-    ? `SPEC | critério deferido | citação do usuário:\n\n${rows.join('\n')}\n\nRetomar um item = SPEC nova citando a origem (ou reopen se o fechamento foi indevido).\n`
-    : '_Nenhum item deferido — nenhum marcador [aceito-incompleto] no repositório._\n';
-  return s;
-}
-function cmdIndex(opts = {}) {
-  const root = requireRoot();
-  ensureGitkeeps(root); // rede de segurança do CI: index roda no docs-gate e após close/archive — garante estrutura em checkout fresco
-  writeFile(P(root, 'docs', 'INDEX.md'), genIndex(root));
-  writeFile(P(root, 'docs', 'ARCHIVE-INDEX.md'), genArchiveIndex(root));
-  writeFile(P(root, 'docs', 'PROGRAMS.md'), genProgramsIndex(root));
-  writeFile(P(root, 'docs', 'DEFERRED.md'), genDeferred(root));
-  if (!opts.quiet) out('regenerados: docs/INDEX.md, docs/ARCHIVE-INDEX.md, docs/PROGRAMS.md e docs/DEFERRED.md (determinístico, sem timestamp)');
-}
-
-// ---------------------------------------------------------------- descoberta de backlog (next/programs/roadmap)
-
-// SPECs em future/ com Status draft (via main.md) — [{ id }]
-function futureDraftSpecs(root) {
-  const outArr = [];
-  for (const s of listSpecs(root).filter((x) => x.phase === 'future')) {
-    const st = parseMain(readSafe(P(s.dir, 'main.md'))).fields.Status || null;
-    if (st === 'draft') outArr.push({ id: s.id, dir: s.dir });
-  }
-  return outArr.sort((a, b) => (a.id < b.id ? -1 : 1));
-}
-// lê docs/ROADMAP.md — array de SPEC-ids na ordem (ignora comentários/linhas sem SPEC-id)
-function parseRoadmap(root) {
-  const p = P(root, 'docs', 'ROADMAP.md');
-  if (!exists(p)) return [];
-  const ids = [];
-  for (const line of stripFences(norm(read(p))).split('\n')) {
-    // entradas "N. SPEC-..." ou "- SPEC-..." — extrai o SPEC-id por regex, linhas sem SPEC-id são ignoradas
-    if (!/^\s*(?:\d+\.|-)\s+/.test(line)) continue;
-    const m = /SPEC-\d{8}-\d{4}(?:-[a-z0-9][a-z0-9-]*)?/.exec(line);
-    if (m) ids.push(m[0]);
-  }
-  return ids;
-}
-// estado derivado de um programa (status vem do main.md de cada nó, fonte única)
-// retorna { ready:[], active:[], blocked:[{id,waits:[]}], done:[], total, open, owner }
-function computeProgramState(prog, statusOf) {
-  const ready = [], active = [], blocked = [], done = [], paused = [];
-  const isDone = (st) => st === 'done' || st === 'discarded';
-  for (const n of prog.nodes) {
-    const st = statusOf(n.id);
-    if (isDone(st)) { done.push(n.id); continue; }
-    if (st === 'active') { active.push(n.id); continue; }
-    if (st === 'paused') { paused.push(n.id); continue; } // visível, mas não pegável — retomar é decisão (resume)
-    if (st === 'draft') {
-      const waits = n.deps.filter((d) => !isDone(statusOf(d)));
-      if (waits.length) blocked.push({ id: n.id, waits });
-      else ready.push(n.id);
-    }
-    // null (nó sem SPEC): o audit --deps acusa como erro — aqui não listado
-  }
-  const total = prog.nodes.length;
-  const open = done.length < total; // ≥1 nó ∉ {done, discarded}
-  return { ready, active, blocked, done, paused, total, open, owner: prog.owner || '—' };
-}
-// conteúdo determinístico de docs/PROGRAMS.md (GERADO por specctl index) — formato §1 do contrato
-function genProgramsIndex(root) {
-  const statusOf = makeStatusOf(listSpecs(root));
-  const progs = parsePrograms(root);
-  let s = `# PROGRAMS\n\n${GERADO_MARK}\n\n`;
-  if (!progs.length) return s + '_Sem programas._\n';
-  const entries = progs.map((p) => ({ prog: p, state: computeProgramState(p, statusOf) }));
-  // ordenar: abertos primeiro, depois concluídos; dentro, por slug
-  entries.sort((a, b) => {
-    if (a.state.open !== b.state.open) return a.state.open ? -1 : 1;
-    return a.prog.slug < b.prog.slug ? -1 : 1;
-  });
-  const blocks = [];
-  for (const { prog, state } of entries) {
-    const situacao = state.open ? 'aberto' : 'concluído';
-    let block = `## ${prog.slug} — ${situacao} · ${state.done.length}/${state.total} · owner ${state.owner}\n`;
-    if (state.ready.length) block += `- prontos: ${state.ready.join(', ')}\n`;
-    if (state.active.length) block += `- em progresso: ${state.active.join(', ')}\n`;
-    if (state.blocked.length) {
-      const bl = state.blocked.map((b) => `${b.id} (aguarda ${b.waits.join(', ')})`).join(', ');
-      block += `- bloqueados: ${bl}\n`;
-    }
-    if (state.paused.length) block += `- pausados: ${state.paused.join(', ')} (retomar: specctl resume)\n`;
-    if (state.done.length) block += `- concluídos: ${state.done.join(', ')}\n`;
-    blocks.push(block);
-  }
-  return s + blocks.join('\n');
-}
-
-// ---------------------------------------------------------------- lint (§8)
-
-function extractRfs(txt) {
-  const clean = stripFences(norm(txt)); // RF-n de EXEMPLO em bloco de código não é requisito real
-  const s = new Set();
-  for (const m of clean.matchAll(/^\s*(?:#{1,6}\s+|[-*]\s+|\d+\.\s+)?\*{0,2}RF-(\d+)/gm)) s.add(+m[1]);
-  if (!s.size) for (const m of clean.matchAll(/\bRF-(\d+)\b/g)) s.add(+m[1]);
-  return s;
-}
-function coveredRfs(text) {
-  const s = new Set();
-  for (const m of text.matchAll(/\(cobre ([^)]*)\)/g)) {
-    for (const r of m[1].matchAll(/RF-(\d+)/g)) s.add(+r[1]);
-  }
-  return s;
-}
-function lintJournal(root, jp, err, warn2, v3) {
-  const rep = (r, m) => { if (v3 && warn2) warn2(r, m, { stage1: true }); else err(r, m); };
-  const txt = norm(read(jp));
-  const lines = txt.split('\n');
-  const relp = relOf(root, jp);
-  const snapIdx = [];
-  lines.forEach((l, i) => { if (/^## SNAPSHOT\b/.test(l)) snapIdx.push(i); });
-  if (!snapIdx.length) err(relp, 'journal sem heading "## SNAPSHOT" (formato §3.3)');
-  else {
-    if (snapIdx[0] >= 60) err(relp, `SNAPSHOT começa na linha ${snapIdx[0] + 1} — DEVE caber nas primeiras 60 linhas`);
-    if (snapIdx.length > 1) err(relp, 'heading "## SNAPSHOT" duplicado — SNAPSHOT é único e sobrescrito');
-  }
-  const logIdx = lines.findIndex((l) => /^## LOG\b/.test(l));
-  if (logIdx >= 0 && snapIdx.length && logIdx > 60) err(relp, `SNAPSHOT termina na linha ${logIdx + 1} — DEVE caber nas primeiras 60 linhas (o brief trunca em 60)`);
-  const snapStart = snapIdx.length ? snapIdx[0] : -1;
-  const snapEnd = logIdx >= 0 ? logIdx : lines.length;
-  lines.forEach((l, i) => {
-    if ((/^#{1,6}\s.*TL;?DR/i.test(l) || /^\*\*TL;?DR/i.test(l)) && (i < snapStart || i >= snapEnd)) {
-      err(relp, `TL;DR fora do SNAPSHOT (linha ${i + 1}) — o único sumário sobrescrito é o SNAPSHOT`);
-    }
-  });
-  if (logIdx >= 0) {
-    const entryRe = new RegExp(`^## \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} — \\[(MARCO|${LOG_TYPES.join('|')})\\]`);
-    for (let i = logIdx + 1; i < lines.length; i++) {
-      if (/^##\s/.test(lines[i]) && !entryRe.test(lines[i])) {
-        rep(relp, `entrada de LOG inválida (linha ${i + 1}): "${truncate(lines[i], 60)}" — formato: ## YYYY-MM-DD HH:MM — [tipo] Título; tipos: ${LOG_TYPES.join(' ')}`);
-      }
-    }
-  }
-}
-const POINTER_KEYS = ['PRD', 'TechSpec', 'Tasks', 'QA', 'Review', 'Bugfix', 'Bugs', 'Evidence'];
-
-function runLint(root, opts = {}) {
-  const E = [], W = [];
-  const err = (f, m) => E.push({ f, m });
-  // stage1: avisos "warn no 1º release" (§8) — NUNCA promovidos a erro por --strict
-  const warn = (f, m, o = {}) => W.push({ f, m, ...o });
-
-  // manifesto
-  const manPath = P(root, 'docs', '.spec-system.json');
-  if (!exists(manPath)) warn('docs/.spec-system.json', 'manifesto ausente — modo compatibilidade v3 (rode a skill spec-system-init, modo UPGRADE)');
-  else { try { JSON.parse(read(manPath)); } catch (e) { err('docs/.spec-system.json', `JSON inválido: ${e.message}`); } }
-
-  // estrutura de pastas
-  for (const d of ['features', 'active', 'future', 'archive', 'discard', 'claims', 'programs']) {
-    if (!isDir(P(root, 'docs', d))) err(`docs/${d}/`, 'pasta obrigatória ausente (estrutura v4 — rode specctl init)');
-  }
-
-  // taxonomy + features
-  const tax = parseTaxonomy(root);
-  const feats = featureFiles(root);
-  if (!tax && feats.length) warn('docs/TAXONOMY.md', 'ausente — R.13 exige vocabulário canônico de áreas');
-  const decSeen = new Map();
-  for (const f of feats) {
-    const relp = relOf(root, f.path);
-    const txt = norm(readSafe(f.path));
-    if (!/^\*\*Keywords:\*\*/m.test(txt)) err(relp, 'feature sem linha **Keywords:** (formato §4)');
-    if (!/^\*\*Resumo:\*\*/m.test(txt)) err(relp, 'feature sem linha **Resumo:** (formato §4)');
-    for (const h of ['## Specs desta feature', '## Estado atual', '## Decisões arquiteturais ativas', '## Gotchas']) {
-      if (!txt.includes(h)) err(relp, `seção obrigatória ausente: "${h}" (formato §4)`);
-    }
-    if (/###\s+Em execução/.test(txt)) warn(relp, 'seção "Em execução" foi removida na v4 — o trabalho em voo vive em docs/claims/ (specctl activate)');
-    for (const m of stripFences(txt).matchAll(/^\s*-\s*(?:\*\*)?(DEC-\d{8}-\d{4}(?:-[a-z0-9-]+)?)/gm)) { // DEC de EXEMPLO em fence não conta
-      if (decSeen.has(m[1])) err(relp, `DEC-id duplicado: ${m[1]} (também definido em ${decSeen.get(m[1])})`);
-      else decSeen.set(m[1], relp);
-    }
-    // features/<area>.md NÃO tem teto: é memória viva por área, auto-carregada no N1, e o nº de features do sistema é ilimitado. Rollup (specctl rollup <area>) é ferramenta MANUAL, opcional — o autor decide quando enxugar o auto-load; nada é lintado nem bloqueado por tamanho de feature.
-    if (tax && !tax.has(f.area)) err(relp, `feature '${f.area}' não coberta pela TAXONOMY.md — R.13: adicione a linha '- ${f.area} — <definição>'`);
-  }
-
-  // SPECs
-  for (const spec of listSpecs(root)) {
-    const relDir = `docs/${spec.phase}/${spec.id}`;
-    if (!SPEC_RE.test(spec.id)) { err(relDir, 'nome de pasta fora do padrão SPEC-YYYYMMDD-HHMM-slug (R.1)'); continue; }
-    const mainPath = P(spec.dir, 'main.md');
-    const mainRel = `${relDir}/main.md`;
-    if (!exists(mainPath)) { err(relDir, 'main.md ausente (arquivo canônico — R.3)'); continue; }
-    const pm = parseMain(read(mainPath));
-    for (const k of ['Status', 'Porte', 'Owner', 'Criada', 'Keywords', 'Features', 'Resumo']) {
-      if (!(k in pm.fields) || pm.fields[k] === '') err(mainRel, `campo obrigatório ausente/vazio: **${k}:** (formato §3.1)`);
-    }
-    const st = pm.fields.Status;
-    if (st && !STATUS_ENUM.includes(st)) err(mainRel, `Status inválido '${st}' — enum: ${STATUS_ENUM.join(' | ')}`);
-    if (pm.fields.Porte && !['P', 'M', 'G'].includes(pm.fields.Porte)) err(mainRel, `Porte inválido '${pm.fields.Porte}' — use P | M | G`);
-    if (pm.fields.Owner === '—') err(mainRel, 'Owner obrigatório (use @handle) — formato §3.1');
-    if (st && STATUS_ENUM.includes(st) && !PHASE_STATUS[spec.phase].includes(st)) {
-      err(mainRel, `coerência pasta↔status violada: ${spec.phase}/ exige status ${PHASE_STATUS[spec.phase].join(' ou ')}, encontrado '${st}'`);
-    }
-    const tm = /^# SPEC-(\d{8}-\d{4})\b/.exec(pm.lines[0] || '');
-    if (!tm) warn(mainRel, 'título fora do formato "# SPEC-YYYYMMDD-HHMM: <Título>"');
-    else if (`SPEC-${tm[1]}` !== idPrefix(spec.id)) warn(mainRel, `título (${tm[1]}) não bate com o id da pasta (${spec.id})`);
-    for (const t of ['Objetivo', 'Implementação']) {
-      if (!sectionRange(pm, (x) => x === t || x.startsWith(t + ' '))) err(mainRel, `seção obrigatória ausente: ## ${t}`);
-    }
-    const esc = sectionRange(pm, (x) => x === 'Escopo' || x.startsWith('Escopo'));
-    if (!esc) err(mainRel, 'seção obrigatória ausente: ## Escopo (DENTRO/FORA)');
-    else {
-      const body = pm.lines.slice(esc[0], esc[1]).join('\n');
-      if (!body.includes('DENTRO') || !body.includes('FORA')) warn(mainRel, 'seção Escopo sem blocos DENTRO/FORA explícitos');
-    }
-    const specFeats = splitList(pm.fields.Features || '');
-    if (tax) {
-      for (const ft of specFeats) {
-        if (!tax.has(ft)) err(mainRel, `feature '${ft}' não existe na TAXONOMY.md (R.4/R.13)`);
-      }
-    } else if (specFeats.length) {
-      warn(mainRel, 'docs/TAXONOMY.md ausente — vínculo **Features:** não validável (R.4); crie a TAXONOMY');
-    }
-    if (!specFeats.length && st && st !== 'draft') warn(mainRel, '**Features:** vazio — R.4 exige vínculo a feature antes da ativação');
-    // checkboxes do main.md (qualquer [x] sem timestamp = ERRO — R.6)
-    pm.lines.forEach((l) => {
-      const m = /^\s*-\s*\[(x|X)\]\s*(.*)$/.exec(l);
-      if (m && !hasTs(l)) { const msg = `checkbox [x] sem timestamp (R.6): "${truncate(m[2], 60)}"`; if (spec.v3) warn(mainRel, msg, { stage1: true }); else err(mainRel, msg); }
-    });
-    const crit = getCriteria(pm);
-    const porteLint = (pm.fields.Porte || 'M').toUpperCase();
-    if (crit === null) err(mainRel, 'seção obrigatória ausente: ## Critério de aceite');
-    else {
-      if (!crit.length) warn(mainRel, 'Critério de aceite sem checkboxes — o contrato R.6.2 está vazio');
-      // D1 — gramática por porte: P não usa verify: (evidência via check); M/G mantêm verify:
-      // Só vale para SPECs em construção (active/future); archive/discard são históricas e imutáveis
-      // (SPECs P v4.0 com verify: foram legais quando fechadas — não reprovar retroativamente). v3-compat idem.
-      if (porteLint === 'P' && (spec.phase === 'active' || spec.phase === 'future') && !spec.v3) {
-        for (const c of crit) {
-          if (hasVerifyTag(c.raw)) err(mainRel, `porte P não usa verify: — use specctl check (ou escalate para M): "${truncate(c.text, 60)}"`);
-        }
-      }
-      for (const c of crit) {
-        if (c.checked) {
-          const evid = (hasTs(c.raw) && hasCommitEv(c.raw)) || hasVerifyTag(c.raw) || hasEvidenceTag(c.raw);
-          if (!evid) {
-            const msg = `critério [x] sem evidência (timestamp+commit, verify: ou evidence:): "${truncate(c.text, 60)}" (R.6.2)`;
-            if (spec.phase === 'archive' && !spec.v3) err(mainRel, msg); else warn(mainRel, msg, { stage1: true });
-          }
-        } else if (spec.phase === 'archive') {
-          const critErr = spec.v3 ? (mm) => warn(mainRel, mm, { stage1: true }) : (mm) => err(mainRel, mm);
-          if (!c.raw.includes('[aceito-incompleto')) critErr(`critério aberto em archive sem marcador [aceito-incompleto: "citação" YYYY-MM-DD HH:MM]: "${truncate(c.text, 60)}" (R.6.2 — só o USUÁRIO aceita incompleto)`);
-          else if (!ACEITO_RE.test(c.raw)) critErr(`marcador [aceito-incompleto: ...] malformado — exige citação entre aspas + timestamp: "${truncate(c.text, 60)}"`);
-        }
-      }
-    }
-    if (spec.phase === 'archive' && (pm.fields['Commit final'] || '—').trim() === '—') {
-      err(mainRel, '**Commit final:** — em SPEC arquivada (R.6.1: registre o hash final)');
-    }
-    if (spec.phase === 'archive' || spec.phase === 'discard') {
-      const dg = P(spec.dir, 'digest.md');
-      if (!exists(dg)) err(`${relDir}/digest.md`, 'digest.md obrigatório no fechamento (archive E discard) — ≤2.000 bytes');
-      else {
-        const b = digestMeasure(read(dg)); // 2c: LF + comentários HTML descontados
-        if (b > 2000) err(`${relDir}/digest.md`, `orçamento excedido: ${b} > 2000 bytes (R.16) — digest é o resumo denso, não o journal`);
-      }
-    }
-    if (spec.phase === 'discard' && !pm.raw.includes('## Justificativa de descarte')) {
-      err(mainRel, 'SPEC descartada sem seção "## Justificativa de descarte" (R.5)');
-    }
-    const jp = P(spec.dir, 'journal.md');
-    const needJournal = spec.phase === 'active' || spec.phase === 'archive' || spec.phase === 'discard' || (spec.phase === 'future' && st === 'paused');
-    if (needJournal && !exists(jp)) err(`${relDir}/journal.md`, 'journal.md ausente (arquivo canônico — R.3; pausada mantém main+journal)');
-    if (exists(jp)) lintJournal(root, jp, err, warn, spec.v3);
-    for (const key of POINTER_KEYS) {
-      const v = pm.fields[key];
-      if (!v || v === '—') continue;
-      const target = v.split(/\s+\(/)[0].trim().replace(/^`|`$/g, '');
-      if (!target) continue;
-      if (!exists(P(spec.dir, target)) && !exists(P(root, target))) {
-        warn(mainRel, `ponteiro **${key}:** aponta para arquivo inexistente: ${target}`, { stage1: true });
-      }
-    }
-    const ws = pm.fields.Workspace;
-    if (ws && ws !== '—' && ws !== 'inline' && !exists(P(root, ws)) && spec.phase === 'active') {
-      warn(mainRel, `**Workspace:** '${ws}' não existe no repositório`);
-    }
-    const prdPath = P(spec.dir, 'prd.md');
-    if (exists(prdPath) && crit) {
-      const rfs = extractRfs(read(prdPath));
-      const covered = coveredRfs(crit.map((c) => c.raw).join('\n'));
-      for (const n of [...rfs].sort((a, b) => a - b)) {
-        if (!covered.has(n)) err(mainRel, `RF-${n} do prd.md sem cobertura no Critério de aceite — use "(cobre RF-${n})" em ≥1 critério (rastreabilidade §3.2)`);
-      }
-    }
-  }
-
-  // orçamentos de camada (R.16)
-  // AGENTS.md carrega, por necessidade, a seção "Sem hooks?" que o CLAUDE.md dispensa (hooks fazem esse trabalho) — orçamento diferenciado, não hack.
-  // docs/INDEX.md NÃO entra: é enumeração GERADA (specctl index) cujo tamanho escala com features×SPECs — capar em bytes é erro de categoria (deadlock: gerado não se edita). Disciplina do INDEX é por-entrada (1 linha/SPEC), não por total.
-  for (const [f, max] of [['CLAUDE.md', 6000], ['AGENTS.md', 6200], ['docs/RULES.md', 5000]]) {
-    const fp = P(root, ...f.split('/'));
-    if (exists(fp)) {
-      const b = lfBytes(read(fp)); // 2c: bytes LF-normalizados (strip CR/BOM)
-      if (b > max) E.push({ f, m: `orçamento excedido: ${b} > ${max} bytes (R.16) — mova conteúdo para camada mais profunda (rollup, não corte)` });
-    }
-  }
-
-  // ROADMAP: entrada morta some da descoberta em silêncio — id com typo/arquivado/descartado é invisível no `next`
-  {
-    const allSpecs = listSpecs(root);
-    const phaseOf = new Map(allSpecs.map((s) => [s.id, s.phase]));
-    const statusOf = makeStatusOf(allSpecs);
-    for (const id of parseRoadmap(root)) {
-      if (!phaseOf.has(id)) { warn('docs/ROADMAP.md', `cita ${id} que NÃO EXISTE (typo?) — a entrada é ignorada pelo specctl next`); continue; }
-      const ph = phaseOf.get(id), st = statusOf(id);
-      if (ph === 'archive' || ph === 'discard') warn('docs/ROADMAP.md', `cita ${id} já em ${ph}/ — remova a linha (entrada morta, ignorada pelo next)`);
-      else if (ph === 'future' && st === 'paused') warn('docs/ROADMAP.md', `cita ${id} PAUSADA — retome via specctl resume ou remova do roadmap (paused não aparece no next)`);
-    }
-  }
-  // INDEX/ARCHIVE-INDEX/DEFERRED gerados e idempotentes (DEFERRED só warn quando ausente — repos v4.0/4.1 antigos não têm)
-  for (const [f, gen] of [['docs/INDEX.md', genIndex], ['docs/ARCHIVE-INDEX.md', genArchiveIndex], ['docs/DEFERRED.md', genDeferred]]) {
-    const fp = P(root, ...f.split('/'));
-    if (!exists(fp)) { W.push({ f, m: 'ausente — rode: node scripts/specctl.mjs index' }); continue; }
-    const txt = read(fp);
-    if (!txt.includes(GERADO_MARK)) E.push({ f, m: `marcador "${GERADO_MARK}" ausente — arquivo é GERADO, não edite à mão` });
-    else if (norm(gen(root)) !== norm(txt)) E.push({ f, m: 'desatualizado (regeneração difere) — rode: node scripts/specctl.mjs index' });
-  }
-
-  // secret-scan em docs/ (R.15) — ERRO
-  for (const fp of walkFiles(P(root, 'docs'), { exts: ['.md', '.txt', '.json', '.yml', '.yaml'] })) {
-    for (const h of scanSecrets(readSafe(fp))) {
-      E.push({ f: relOf(root, fp), m: `segredo detectado (${h.tipo}) na linha ${h.line} — R.15: substitua por <REDACTED:${h.tipo}> e ROTACIONE a credencial` });
-    }
-  }
-
-  if (opts.targetMain) {
-    const act = activeSpecs(root);
-    if (act.length) E.push({ f: 'docs/active/', m: `R.2: docs/active/ deve estar vazio em main — encontrado: ${act.map((s) => s.id).join(', ')}` });
-  }
-  return { E, W };
-}
-function reportLint(E, W) {
-  // tom (2b): erros primeiro; avisos DEPOIS, sob header que deixa claro que não bloqueiam
-  for (const e of E) process.stderr.write(`ERRO  ${e.f}: ${e.m}\n`);
-  if (W.length) {
-    process.stdout.write('AVISOS (não bloqueiam archive/close/CI):\n');
-    for (const w of W) process.stdout.write(`AVISO ${w.f}: ${w.m}\n`);
-  }
-  process.stdout.write(`\nlint: ${E.length} erro(s), ${W.length} aviso(s)\n`);
-}
-function cmdLint(flags) {
-  const root = requireRoot();
-  const { E, W } = runLint(root, { targetMain: !!flags['target-main'] });
-  reportLint(E, W);
-  // --strict promove a erro APENAS avisos não-stage1 (§8: ponteiro ausente e [x] sem evidência em active/ ficam warn no 1º release; tamanho de feature não é mais lintado)
-  const strictW = W.filter((w) => !w.stage1);
-  const fail = E.length > 0 || (flags.strict && strictW.length > 0);
-  if (flags.strict && !E.length && strictW.length) process.stdout.write('(--strict: avisos contam como falha — exceto avisos de 1º release do §8)\n');
-  process.exit(fail ? 1 : 0);
-}
-
-// ---------------------------------------------------------------- audit (§8)
-
-function parsePrograms(root) {
-  const progs = [];
-  const base = P(root, 'docs', 'programs');
-  if (!isDir(base)) return progs;
-  for (const fp of walkFiles(base, { exts: ['.md'] })) {
-    const txt = norm(readSafe(fp));
-    const nodes = [];
-    for (const m of txt.matchAll(/^-\s+(SPEC-\S+)\s*\|\s*depende de:\s*(.*)$/gm)) {
-      const deps = m[2].trim() === '—' ? [] : [...m[2].matchAll(/SPEC-[\w-]+/g)].map((x) => x[0]);
-      nodes.push({ id: m[1], deps });
-    }
-    // Owner declarado no manifesto do programa (**Owner:** @handle)
-    const owner = ((/^\*\*Owner:\*\*\s*(.*)$/m.exec(txt) || [])[1] || '').trim() || '—';
-    progs.push({ slug: path.basename(fp, '.md'), rel: relOf(root, fp), txt, nodes, owner });
-  }
-  return progs;
-}
-// resolve o Status (main.md) de um SPEC-ref (id exato, prefixo ou prefixo de timestamp) — null se não existe
-function makeStatusOf(specs) {
-  return (ref) => {
-    // igualdade exata em TODA a lista PRIMEIRO — fallback por prefixo só depois (duas SPECs no mesmo
-    // minuto compartilham o idPrefix; o .find() com OR devolvia o status da vizinha e corrompia o DAG)
-    let s = specs.find((x) => x.id === ref);
-    if (!s) s = specs.find((x) => x.id.startsWith(ref) || ref.startsWith(idPrefix(x.id)));
-    if (!s) return null;
-    return parseMain(readSafe(P(s.dir, 'main.md'))).fields.Status || null;
-  };
-}
-function auditDeps(root, E, W) {
-  const specs = listSpecs(root);
-  const statusOf = makeStatusOf(specs);
-  for (const prog of parsePrograms(root)) {
-    if (!prog.nodes.length) { W.push({ f: prog.rel, m: 'programa sem nós (- SPEC-<id> | depende de: ...)' }); continue; }
-    if (/^\s*(\*\*)?Bloqueia/m.test(prog.txt)) W.push({ f: prog.rel, m: '"Bloqueia"/ordem são DERIVADOS do DAG — não escreva no manifesto (R.14)' });
-    const known = new Map(prog.nodes.map((n) => [n.id, n]));
-    for (const n of prog.nodes) {
-      if (statusOf(n.id) === null) E.push({ f: prog.rel, m: `nó inexistente no repositório: ${n.id} (R.14: todo nó do programa é uma SPEC real)` });
-      for (const d of n.deps) {
-        if (statusOf(d) === null && !known.has(d)) E.push({ f: prog.rel, m: `dependência inexistente: ${n.id} depende de ${d}` });
-      }
-    }
-    // ciclos (DFS)
-    const color = new Map();
-    const stack = [];
-    let cycle = null;
-    const visit = (id) => {
-      if (cycle) return;
-      color.set(id, 1); stack.push(id);
-      for (const d of (known.get(id)?.deps || [])) {
-        if (!known.has(d)) continue;
-        if (color.get(d) === 1) { cycle = [...stack.slice(stack.indexOf(d)), d]; return; }
-        if (!color.has(d)) visit(d);
-      }
-      color.set(id, 2); stack.pop();
-    };
-    for (const n of prog.nodes) { if (!color.has(n.id)) visit(n.id); if (cycle) break; }
-    if (cycle) E.push({ f: prog.rel, m: `ciclo de dependências detectado: ${cycle.join(' → ')} (R.14: DAG obrigatório)` });
-    // coerência status × DAG
-    for (const n of prog.nodes) {
-      const st = statusOf(n.id);
-      for (const d of n.deps) {
-        const ds = statusOf(d);
-        if (st === 'done' && ds && ds !== 'done') W.push({ f: prog.rel, m: `incoerência status×DAG: ${n.id} (done) depende de ${d} (${ds})` });
-        if (st === 'active' && ds === 'discarded') W.push({ f: prog.rel, m: `incoerência status×DAG: ${n.id} (active) depende de ${d} (discarded)` });
-      }
-    }
-  }
-}
-const PIPELINE_ART_RE = /^docs\/(active|future|archive|discard)\/(SPEC-[^/]+)\/((?:\d+_task(?:_review)?|tasks|prd|techspec|bugs|qa-report|review-report|bugfix-report)\.md)$/;
-
-function auditPr(root, base, E, W) {
-  if (!base) die('audit --pr exige --base <sha> (base do PR) — sem base resolvível o gate falha FECHADO');
-  git(['rev-parse', '--verify', `${base}^{commit}`], root);
-  const diff = git(['diff', '--name-status', '-M', `${base}...HEAD`], root);
-  const removedActive = new Set();
-  const touched = new Set();
-  const added = new Set();
-  const specIdFrom = (p) => {
-    const m = /^docs\/active\/(SPEC-[^/]+)\//.exec(p);
-    return m ? m[1] : null;
-  };
-  for (const line of diff.split('\n').filter(Boolean)) {
-    const parts = line.split('\t');
-    const st = parts[0];
-    if (st.startsWith('R')) {
-      const [, oldP, newP] = parts;
-      touched.add(newP); added.add(newP);
-      const sid = specIdFrom(oldP);
-      if (sid && !newP.startsWith(`docs/active/${sid}/`)) removedActive.add(sid);
-    } else {
-      const p = parts[1];
-      touched.add(p);
-      if (st === 'A') added.add(p);
-      if (st === 'D') { const sid = specIdFrom(p); if (sid) removedActive.add(sid); }
-    }
-  }
-  const specs = listSpecs(root);
-  for (const id of removedActive) {
-    const loc = specs.find((s) => s.id === id);
-    if (loc && loc.phase === 'active') continue; // reorganização interna, segue ativa
-    if (!loc) { E.push({ f: `docs/active/${id}`, m: 'SPEC saiu de docs/active/ e NÃO existe mais no repositório — R.5: nunca deletar; destinos válidos: archive/ (done), discard/ (com justificativa) ou future/ (pausada)' }); continue; }
-    const pm = parseMain(readSafe(P(loc.dir, 'main.md')));
-    const relMain = `docs/${loc.phase}/${id}/main.md`;
-    if (loc.phase === 'archive') {
-      if (!exists(P(loc.dir, 'digest.md'))) E.push({ f: relMain, m: 'archive sem digest.md — bloqueado (fechamento §3.4)' });
-      const crit = getCriteria(pm) || [];
-      for (const c of crit) {
-        if (!c.checked && !ACEITO_RE.test(c.raw)) E.push({ f: relMain, m: `archive com critério aberto sem [aceito-incompleto: ...]: "${truncate(c.text, 60)}" (R.6.2)` });
-        if (c.checked && !((hasTs(c.raw) && hasCommitEv(c.raw)) || hasVerifyTag(c.raw) || hasEvidenceTag(c.raw))) E.push({ f: relMain, m: `archive com critério [x] sem evidência: "${truncate(c.text, 60)}" (R.6.2)` });
-      }
-      for (const ft of splitList(pm.fields.Features || '')) {
-        const r = featureConcludedOk(root, ft, id);
-        if (!r.ok) E.push({ f: relMain, m: r.why + ' — R.7 valida por CONTEÚDO no diff do PR' });
-      }
-    } else if (loc.phase === 'discard') {
-      if (!pm.raw.includes('## Justificativa de descarte')) E.push({ f: relMain, m: 'discard sem seção "## Justificativa de descarte" — bloqueado (R.5)' });
-      if (!exists(P(loc.dir, 'digest.md'))) E.push({ f: relMain, m: 'discard sem digest.md — bloqueado (lições preservadas, R.5)' });
-    } else if (loc.phase === 'future') {
-      if ((pm.fields['Pausada em'] || '—').trim() === '—') E.push({ f: relMain, m: 'SPEC voltou a future/ sem **Pausada em:** preenchido — pausa legítima registra motivo (R.5)' });
-    }
-  }
-  for (const p of added) {
-    const m = PIPELINE_ART_RE.exec(p);
-    if (!m) continue;
-    const sid = m[2];
-    const journalTouched = [...touched].some((t) => t.endsWith('/journal.md') && t.includes(`/${sid}/`));
-    if (!journalTouched) W.push({ f: p, m: `artefato de pipeline sem contrapartida no journal da ${sid} (R.6.1) — registre [nota]/[decisão]/[descoberta] no LOG` });
-  }
-  // arquivo no commit base (ausência = condição esperada de PR, não erro): retorna null sem AVISO
-  const showAtBase = (relPath) => { const r = gitRun(['show', `${base}:${relPath}`], root); return r.ok ? r.out : null; };
-  // (4c-i) campo Porte mudou base..HEAD sem entrada de journal (escalate/deescalate/porte) = ERRO (D2)
-  for (const s of specs.filter((x) => x.phase === 'active')) {
-    const relMain = `docs/active/${s.id}/main.md`;
-    const baseMain = showAtBase(relMain);
-    if (baseMain == null) continue; // main.md não existia no base (SPEC nova/movida) — nada a diffar
-    const basePorte = (parseMain(baseMain).fields.Porte || '').toUpperCase();
-    const headPorte = (parseMain(readSafe(P(s.dir, 'main.md'))).fields.Porte || '').toUpperCase();
-    if (basePorte && headPorte && basePorte !== headPorte) {
-      const jTxt = norm(readSafe(P(s.dir, 'journal.md')));
-      const logPart = jTxt.includes('## LOG') ? jTxt.slice(jTxt.indexOf('## LOG')) : jTxt;
-      if (!/escalat|deescalat|porte/i.test(logPart)) {
-        E.push({ f: relMain, m: `campo Porte mudou (${basePorte} → ${headPorte}) sem entrada de journal (escalate/deescalate) — use node scripts/specctl.mjs escalate|deescalate (D2), nunca edite **Porte:** à mão` });
-      }
-    }
-  }
-  // (features/<area>.md não têm ratchet de tamanho: crescer memória viva de uma área nunca bloqueia PR — rollup é manual/opcional.)
-  // (4c-iii) R.17: commit do range que toca CÓDIGO sob SPEC ativa sem trailer `Spec: SPEC-<id>` = WARN
-  // (warn, não erro: histórico não se reescreve barato — o aviso educa os próximos commits)
-  if (specs.some((x) => x.phase === 'active')) {
-    const lg = gitRun(['log', '--format=%h%x00%(trailers:key=Spec,valueonly,separator=%x2C)%x00%s', `${base}..HEAD`], root);
-    if (lg.ok) {
-      const missing = [];
-      for (const row of lg.out.split('\n').filter(Boolean)) {
-        const [h, trailers, subj] = row.split('\0');
-        if (trailers && trailers.trim()) continue;
-        const files = gitRun(['show', '--name-only', '--format=', h], root);
-        if (!files.ok) continue;
-        const touchesCode = files.out.split('\n').some((p) => p && !p.startsWith('docs/') && !p.startsWith('.scratch/') && !p.startsWith('.claude/') && !p.startsWith('.github/') && p !== 'scripts/specctl.mjs' && p !== 'CLAUDE.md' && p !== 'AGENTS.md');
-        if (touchesCode) missing.push(`${h} "${truncate(subj || '', 50)}"`);
-      }
-      if (missing.length) W.push({ f: '(commits do PR)', m: `R.17: ${missing.length} commit(s) tocando código sob SPEC ativa SEM trailer 'Spec: SPEC-<id>': ${missing.slice(0, 3).join(' · ')}${missing.length > 3 ? ` (+${missing.length - 3})` : ''} — inclua o trailer nos próximos commits` });
-    }
-  }
-}
-function auditBase(root, E, W) {
-  const specs = listSpecs(root);
-  const ids = new Set(specs.map((s) => s.id));
-  const prefixes = new Set(specs.map((s) => idPrefix(s.id)));
-  // SPEC fantasma (fora de code fences)
-  const seenGhost = new Set();
-  for (const fp of walkFiles(P(root, 'docs'), { exts: ['.md'] })) {
-    const txt = stripFences(readSafe(fp));
-    for (const m of txt.matchAll(SPEC_REF_RE)) {
-      const ref = m[0];
-      if (ids.has(ref) || prefixes.has(ref)) continue;
-      if ([...ids].some((i) => i.startsWith(ref))) continue;
-      const key = `${relOf(root, fp)}|${ref}`;
-      if (seenGhost.has(key)) continue;
-      seenGhost.add(key);
-      W.push({ f: relOf(root, fp), m: `referência a SPEC fantasma: ${ref} (não existe em nenhuma fase)` });
-    }
-  }
-  // staleness por CONTEÚDO (nunca mtime)
-  const DAY = 24 * 3600 * 1000;
-  for (const s of specs.filter((x) => x.phase === 'active')) {
-    const jp = P(s.dir, 'journal.md');
-    if (!exists(jp)) continue;
-    const m = /^\*\*Última atualização:\*\*\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2})/m.exec(readSafe(jp));
-    if (!m) { W.push({ f: `docs/active/${s.id}/journal.md`, m: 'SNAPSHOT sem **Última atualização:** — staleness indeterminável' }); continue; }
-    const t = parseTs(m[1]);
-    if (t && Date.now() - t.getTime() > 30 * DAY) W.push({ f: `docs/active/${s.id}/journal.md`, m: `SPEC ativa parada há >30 dias (Última atualização: ${m[1]}) — pause com motivo ou retome` });
-  }
-  // anti-fuga + integridade de evidência (D1/A4) — SEMPRE warn (stage1), nunca strict-fail
-  for (const s of specs.filter((x) => x.phase === 'active')) {
-    const pm = parseMain(readSafe(P(s.dir, 'main.md')));
-    const crit = getCriteria(pm) || [];
-    const porte = (pm.fields.Porte || 'M').toUpperCase();
-    // (a) porte P com >3 critérios: sinais de porte M
-    if (porte === 'P' && crit.length > 3) {
-      W.push({ f: `docs/active/${s.id}/main.md`, m: `porte P com ${crit.length} critérios — sinais de porte M; considere: node scripts/specctl.mjs escalate ${s.id} M`, stage1: true });
-    }
-    // (b) critério com "verify: exit 0" sem entrada de LOG contendo "verify:" no journal: evidência sem rastro
-    if (crit.some((c) => /verify:\s*exit 0/.test(c.raw))) {
-      const jTxt = norm(readSafe(P(s.dir, 'journal.md')));
-      const logPart = jTxt.includes('## LOG') ? jTxt.slice(jTxt.indexOf('## LOG')) : jTxt;
-      if (!/verify:/.test(logPart)) {
-        W.push({ f: `docs/active/${s.id}/main.md`, m: `critério com "verify: exit 0" sem entrada de LOG contendo "verify:" no journal — evidência sem rastro (R.6.1); re-verifique com node scripts/specctl.mjs verify ${s.id} --all`, stage1: true });
-      }
-    }
-  }
-  // claims ↔ active
-  const activeIds = new Set(specs.filter((s) => s.phase === 'active').map((s) => s.id));
-  const claimsDir = P(root, 'docs', 'claims');
-  if (isDir(claimsDir)) {
-    for (const fp of walkFiles(claimsDir, { exts: ['.md'] })) {
-      const cid = path.basename(fp, '.md');
-      if (activeIds.has(cid)) continue;
-      const elsewhere = specs.find((s) => s.id === cid);
-      if (elsewhere) W.push({ f: relOf(root, fp), m: `claim órfão: ${cid} está em ${elsewhere.phase}/ — remova o claim (transições via specctl fazem isso)` });
-      // sem SPEC local: pode estar ativa em outra branch — é o design, não avisa
-    }
-    for (const id of activeIds) {
-      if (!exists(claimPath(root, id))) W.push({ f: `docs/active/${id}`, m: 'ativação sem claim (R.11) — recrie: docs/claims/' + id + '.md (specctl activate faz isso)' });
-    }
-    // team: multi — claim existe local mas NÃO na base = invisível aos outros devs (a publicação atrasou)
-    if (manifest(root).team === 'multi') {
-      for (const id of activeIds) {
-        const cp = claimPath(root, id);
-        if (!exists(cp)) continue;
-        const cTxt = read(cp);
-        const base = ((/^\*\*Base:\*\*\s*(.+)$/m.exec(cTxt) || [])[1] || '').trim() || detectBaseBranch(root, currentBranch(root));
-        if (!base || base === '—') continue;
-        const rel = relOf(root, cp);
-        const inBase = gitRun(['cat-file', '-e', `${base}:${rel.split(path.sep).join('/')}`], root);
-        const inRemoteBase = inBase.ok ? inBase : gitRun(['cat-file', '-e', `origin/${base}:${rel.split(path.sep).join('/')}`], root);
-        if (!inBase.ok && !inRemoteBase.ok) {
-          W.push({ f: rel, m: `team=multi: claim de ${id} ainda NÃO publicado em '${base}' — os outros devs não veem o trabalho em voo (R.11). PR trivial: só docs/claims/ (specctl activate imprime os comandos)` });
-        }
-      }
-    }
-  }
-  // decisões >180d ainda ativas
-  for (const f of featureFiles(root)) {
-    for (const line of norm(readSafe(f.path)).split('\n')) {
-      const m = /(DEC-(\d{4})(\d{2})(\d{2})-\d{4}[\w-]*)/.exec(line);
-      if (!m || /obsolet|substitu/i.test(line)) continue;
-      const t = new Date(+m[2], +m[3] - 1, +m[4]);
-      if (Date.now() - t.getTime() > 180 * DAY) W.push({ f: relOf(root, f.path), m: `decisão ativa há >180 dias: ${m[1]} — revalide ou marque obsoleta` });
-    }
-  }
-}
-function cmdAudit(flags) {
-  const root = requireRoot();
-  const E = [], W = [];
-  auditBase(root, E, W);
-  if (flags.deps) auditDeps(root, E, W);
-  if (flags['main-gate']) {
-    const act = activeSpecs(root);
-    if (act.length) E.push({ f: 'docs/active/', m: `R.2 (gate de main): docs/active/ deve estar vazio — encontrado: ${act.map((s) => s.id).join(', ')}` });
-  }
-  if (flags.pr) auditPr(root, flags.base, E, W);
-  for (const e of E) process.stderr.write(`ERRO  ${e.f}: ${e.m}\n`);
-  if (W.length) {
-    process.stdout.write('AVISOS (não bloqueiam archive/close/CI):\n');
-    for (const w of W) process.stdout.write(`AVISO ${w.f}: ${w.m}\n`);
-  }
-  process.stdout.write(`\naudit: ${E.length} erro(s), ${W.length} aviso(s)\n`);
-  process.exit(E.length ? 1 : 0);
-}
-
-// ---------------------------------------------------------------- brief / capsule / stamp
-
-const HARD_BANS = [
-  '1. R.6.2 — contrato binário: só o USUÁRIO aceita critério incompleto (marcador [aceito-incompleto: "citação literal" YYYY-MM-DD HH:MM]). NUNCA reduza escopo em silêncio.',
-  '2. LOG do journal é append-only — NUNCA edite/reescreva entradas antigas; adicione nova entrada datada.',
-  '3. docs/active/ vazio em main — toda SPEC ativa vive em branch de feature.',
-  '4. Artefatos/temporários na pasta da SPEC — tmp/ (descartável) ou evidence/ (persistente); sem SPEC ativa: .scratch/.',
-  '5. PROIBIDO varrer scripts/specctl.mjs ou re-ler docs/rules/* só para "garantir compliance" — os gates dizem o que falta (close <id> --dry). Ler a rule DA TAREFA no momento do uso (transição→lifecycle, artefato→formats) é o caminho CERTO, não viola este ban.',
+const BREAKS = [
+  [/(?<![<>=!-])>=/g, '>'], [/(?<![<>=!])<=(?!>)/g, '<'], [/(?<=[\w)\]] )>(?= [\w(-])/g, '>='], [/(?<=[\w)\]] )<(?= [\w(-])/g, '<='],
+  [/!==/g, '==='], [/===/g, '!=='], [/(?<![=!<>])==(?!=)/g, '!='], [/!=(?!=)/g, '=='],
+  [/&&/g, '||'], [/\|\|(?!=)/g, '&&'], [/\band\b/g, 'or'], [/\bor\b/g, 'and'],
+  [/(?<=[\w)\]] )\+(?= [\w(])/g, '-'], [/(?<=[\w)\]] )-(?= [\w(])/g, '+'], [/(?<=[\w)\]] )\*(?= [\w(])/g, '/'], [/(?<=[\w)\]] )\/(?= [\w(])/g, '*'], [/(?<= )\+=/g, '-='], [/(?<= )-=/g, '+='],
+  [/(?<![\w.$#-])\d+(?![\w.])/g, (number) => String(Number(number) + 1)], [/\btrue\b/g, 'false'], [/\bfalse\b/g, 'true'], [/\bTrue\b/g, 'False'], [/\bFalse\b/g, 'True'],
+  [/\bMath\.(?:round|ceil)\b/g, 'Math.floor'], [/\bMath\.floor\b/g, 'Math.ceil'], [/\bMath\.min\b/g, 'Math.max'], [/\bMath\.max\b/g, 'Math.min'], [/\.some\(/g, '.every('], [/\.every\(/g, '.some('],
 ];
-function specSummary(root, s) {
-  const pm = parseMain(readSafe(P(s.dir, 'main.md')));
-  const crit = getCriteria(pm) || [];
-  const done = crit.filter((c) => c.checked).length;
-  return { pm, feats: splitList(pm.fields.Features || ''), done, total: crit.length };
-}
-// seção compacta "Próximo trabalho" do brief (§Integração no brief)
-// activeNonEmpty=true → 1 linha-resumo (economia); senão as 3 linhas condicionais
-function briefNextLines(root, disc, activeNonEmpty) {
-  const openPrograms = disc.programs.filter((p) => p.state.open);
-  const roadmapCount = (disc.roadmap.next ? 1 : 0) + disc.roadmap.later.length;
-  if (activeNonEmpty) {
-    return [`Backlog: ${openPrograms.length} programa(s) aberto(s), ${roadmapCount} no roadmap — \`specctl next\``];
-  }
-  const L = ['Próximo trabalho:'];
-  const hadContent = L.length;
-  // Programas: 1 SPEC destacada por programa (▶ pronto, senão ⏳ ativo) + contagem de bloqueados
-  if (openPrograms.length) {
-    const parts = openPrograms.map(({ prog, state }) => {
-      const highlight = state.ready[0] || state.active[0];
-      const mark = state.ready[0] ? '▶' : (state.active[0] ? '⏳' : '');
-      let seg = `${prog.slug} (${state.done.length}/${state.total})`;
-      if (highlight) seg += ` ${mark} ${highlight}`;
-      if (state.blocked.length) seg += ` · 🔒${state.blocked.length}`;
-      if (state.paused.length) seg += ` · ⏸${state.paused.length}`;
-      return seg;
-    });
-    L.push(`- Programas: ${parts.join(' | ')}`);
-  }
-  // Roadmap: topo + "(+N)"
-  if (disc.roadmap.next) {
-    const extra = disc.roadmap.later.length ? ` (+${disc.roadmap.later.length})` : '';
-    L.push(`- Roadmap ▶ ${disc.roadmap.next}${extra}`);
-  }
-  // Não-priorizadas: só a contagem
-  if (disc.orphans.length) {
-    L.push(`- Não-priorizadas: ${disc.orphans.length} (rode \`specctl next\` ou priorize em docs/ROADMAP.md)`);
-  }
-  return L.length > hadContent ? L : [];
-}
-function cmdBrief(flags) {
-  const root = findRoot(process.cwd());
-  if (!root) { out('[SDD v4] projeto sem docs/.spec-system.json — rode a skill spec-system-init.'); process.exit(0); }
-  const man = manifest(root);
-  const branch = currentBranch(root);
-  const act = activeSpecs(root);
-  const snapOf = (s) => {
-    const jp = P(s.dir, 'journal.md');
-    if (!exists(jp)) return '(journal.md ausente)';
-    return norm(read(jp)).split('\n').slice(0, 60).join('\n');
-  };
-  // C4 — brief --agent <id>: bundle 1-call (compacto + main.md + SNAPSHOT + próximos passos, sem duplicar)
-  if (flags.agent) {
-    const spec = findSpec(root, String(flags.agent));
-    const B = [];
-    B.push(`[bundle ${spec.id} — 1-call p/ subagente · branch ${branch || '(git indisponível)'} · NOW=${now()}]`);
-    B.push('');
-    B.push('HARD BANS (TIER-0):');
-    for (const b of HARD_BANS) B.push(b);
-    B.push('');
-    B.push('== main.md ==');
-    B.push(norm(readSafe(P(spec.dir, 'main.md'))).replace(/\n+$/, ''));
-    B.push('');
-    B.push(`== SNAPSHOT (${spec.id}) ==`);
-    B.push(snapOf(spec));
-    B.push('== fim do SNAPSHOT ==');
-    B.push('');
-    B.push('Próximos passos:');
-    try { B.push(checklistText(spec, closeStage(root, spec), true)); }
-    catch { B.push(`fechar: node scripts/specctl.mjs close ${spec.id} --dry`); }
-    out(B.join('\n'));
-    process.exit(0);
-  }
-  const L = [];
-  if (flags.compact) {
-    L.push('HARD BANS (TIER-0):');
-    for (const b of HARD_BANS) L.push(b);
-    L.push('');
-    L.push(`Branch: ${branch || '(git indisponível)'} · SPECs ativas: ${act.length ? act.map((s) => s.id).join(', ') : 'nenhuma'}`);
-    if (act.length) { L.push(''); L.push(`== SNAPSHOT (${act[0].id}) ==`); L.push(snapOf(act[0])); }
-    L.push('');
-    L.push('(pré-compact: faça o flush — sobrescreva o SNAPSHOT e registre no LOG o que não pode se perder)');
-    L.push('');
-    L.push(`[SDD v4 · ${man.schema || SCHEMA} · NOW=${now()}]`);
-    out(L.join('\n'));
-    process.exit(0);
-  }
-  // ---- blocos ESTÁVEIS primeiro (E3+E5/C2): bans → referências → INDEX filtrado
-  const activeIds = new Set(act.map((s) => s.id));
-  const myFeats = new Set(act.flatMap((s) => specSummary(root, s).feats));
-  L.push('HARD BANS (TIER-0):');
-  for (const b of HARD_BANS) L.push(b);
-  L.push('');
-  L.push('Referências: criar/editar artefato → docs/rules/formats.md · transição de ciclo → docs/rules/lifecycle.md · programa/DAG → docs/rules/programs.md · interop/workspace → docs/rules/interop.md');
-  // INDEX filtrado pelas Features da SPEC ativa (+ "outras: ver docs/INDEX.md")
-  const idxAll = norm(readSafe(P(root, 'docs', 'INDEX.md'))).split('\n').filter((l) => l.startsWith('- '));
-  L.push('');
-  if (!idxAll.length) {
-    L.push('INDEX (resumo):');
-    L.push('(vazio — rode: node scripts/specctl.mjs index)');
-  } else if (myFeats.size) {
-    const mine = idxAll.filter((l) => { const m = /^-\s+\*\*([^*]+)\*\*/.exec(l); return m && myFeats.has(m[1].trim()); });
-    L.push('INDEX (features desta SPEC):');
-    L.push(...(mine.length ? mine : ['(nenhuma feature da SPEC no INDEX ainda)']));
-    L.push('outras: ver docs/INDEX.md');
-  } else {
-    L.push('INDEX (resumo):');
-    L.push(...idxAll.slice(0, 10));
-    L.push('outras: ver docs/INDEX.md');
-  }
-  // ---- blocos VOLÁTEIS no fim: branch, SPECs ativas, SNAPSHOT, claims, próximo trabalho
-  L.push('');
-  L.push(`Branch: ${branch || '(git indisponível)'}`);
-  if (!act.length) L.push('SPECs ativas: nenhuma (docs/active/ vazio)');
-  else {
-    for (const s of act) {
-      const info = specSummary(root, s);
-      L.push(`SPEC ativa: ${s.id} (${info.feats.join(', ') || 'sem features'}) — critérios ${info.done}/${info.total} [x]`);
-    }
-    if (act.length > 1) L.push('ATENÇÃO: múltiplas SPECs em docs/active/ — indique QUAL no prompt (R.9 exige escolha).');
-    L.push('');
-    L.push(`== SNAPSHOT (${act[0].id}) ==`);
-    L.push(snapOf(act[0]));
-    L.push('== fim do SNAPSHOT ==');
-  }
-  // claims em colisão
-  const collisions = [];
-  const claimsDir = P(root, 'docs', 'claims');
-  if (isDir(claimsDir)) {
-    for (const fp of walkFiles(claimsDir, { exts: ['.md'] })) {
-      const cid = path.basename(fp, '.md');
-      if (activeIds.has(cid)) continue;
-      const txt = readSafe(fp);
-      const cf = splitList((/^\*\*Features:\*\*\s*(.*)$/m.exec(txt) || [])[1] || '');
-      const owner = (/^\*\*Owner:\*\*\s*(.*)$/m.exec(txt) || [])[1] || '?';
-      if (cf.some((x) => myFeats.has(x))) collisions.push(`- ${cid} (${owner}) — features: ${cf.join(', ')}`);
+const PYTHON_ONLY = new Set(['or', 'and']);
+const SKIPPED_LINE = /^\s*(?:import\b|export (?:\*|\{)|from\b|package\b|using\b|require\b|@|#|\/\/|\*|console\.|log(?:ger)?\.|print|super\b)/;
+const WHOLE_STATEMENT = /^\s*(?:(?:await\s+)?[\w$]+(?:\.[\w$]+)*\([^{}]*\);?|if \([^{}]*\) (?:throw|return|continue|break)\b[^{}]*;?|throw\b[^{}]*;)\s*$/;
+
+/** Quebras possíveis numa linha, da mais reveladora para a mais grosseira. */
+export function breaksFor(line, masked, file = 'x.js') {
+  if (!masked.trim() || SKIPPED_LINE.test(line)) return [];
+  const python = file.endsWith('.py');
+  const found = [];
+  for (const [pattern, swap] of BREAKS) {
+    if (PYTHON_ONLY.has(swap) && !python) continue;
+    for (const match of masked.matchAll(pattern)) {
+      const after = typeof swap === 'function' ? swap(match[0]) : swap;
+      found.push({ text: line.slice(0, match.index) + after + line.slice(match.index + match[0].length), what: `\`${match[0].trim()}\` virou \`${after.trim()}\`` });
     }
   }
-  L.push('');
-  L.push(collisions.length ? 'Claims em COLISÃO (mesma feature em voo em outra branch):' : 'Claims em colisão: nenhuma');
-  for (const c of collisions) L.push(c);
-  // itens deferidos com autorização (R.6.2) — visibilidade sem abrir archive
-  const defTxt = readSafe(P(root, 'docs', 'DEFERRED.md'));
-  const defCount = defTxt ? (defTxt.match(/^- SPEC-/gm) || []).length : 0;
-  if (defCount) L.push(`Deferidos (R.6.2, com citação): ${defCount} item(ns) — ver docs/DEFERRED.md`);
-  // Próximo trabalho (formato compacto) — só quando há future/ ou programa aberto
-  const disc = discoveryModel(root);
-  if (disc.hasFuture || disc.anyOpenProgram) {
-    const nextLines = briefNextLines(root, disc, act.length > 0);
-    if (nextLines.length) { L.push(''); L.push(...nextLines); }
-  }
-  L.push('R.9: classifique a 1ª linha da sua resposta: [continuidade: SPEC-x] | [nova] | [livre]');
-  // NOW no FIM (bloco volátil por último)
-  L.push('');
-  L.push(`[SDD v4 · ${man.schema || SCHEMA} · NOW=${now()} · Branch: ${branch || '—'}]`);
-  out(L.join('\n'));
-  process.exit(0);
-}
-// modelo de descoberta compartilhado por `next` e `brief`
-// { programs:[{prog,state}], roadmap:{next,later}, orphans:[SPEC-id], hasFuture, anyOpenProgram }
-function discoveryModel(root) {
-  const specs = listSpecs(root);
-  const statusOf = makeStatusOf(specs);
-  const progs = parsePrograms(root);
-  const programs = progs
-    .map((prog) => ({ prog, state: computeProgramState(prog, statusOf) }))
-    .sort((a, b) => {
-      if (a.state.open !== b.state.open) return a.state.open ? -1 : 1;
-      return a.prog.slug < b.prog.slug ? -1 : 1;
-    });
-  const future = futureDraftSpecs(root); // [{ id, dir }] draft em future/
-  const futureDraftIds = new Set(future.map((f) => f.id));
-  // programa de cada SPEC vem do **Programa:** do main.md
-  const programOf = new Map();
-  for (const f of future) {
-    const prog = (parseMain(readSafe(P(f.dir, 'main.md'))).fields.Programa || '—').trim();
-    programOf.set(f.id, prog && prog !== '—' ? prog : null);
-  }
-  // ROADMAP: percorre a ordem; "próximo" = 1ª entrada em future draft; "depois" = as seguintes ainda-future draft
-  const roadmapIds = parseRoadmap(root);
-  const roadmapFuture = roadmapIds.filter((id) => futureDraftIds.has(id));
-  const roadmap = { next: roadmapFuture[0] || null, later: roadmapFuture.slice(1) };
-  const inRoadmap = new Set(roadmapIds);
-  // órfã = future draft, SEM **Programa:**, E não citada no ROADMAP (nunca auto-ordenada — só listada)
-  const orphans = future
-    .filter((f) => !programOf.get(f.id) && !inRoadmap.has(f.id))
-    .map((f) => f.id)
-    .sort((a, b) => (a < b ? -1 : 1));
-  const anyOpenProgram = programs.some((p) => p.state.open);
-  return { programs, roadmap, orphans, hasFuture: future.length > 0, anyOpenProgram };
-}
-
-function cmdNext(root, flags) {
-  root = root || requireRoot();
-  const model = discoveryModel(root);
-  let programs = model.programs;
-  if (flags.program) {
-    const slug = String(flags.program).trim();
-    if (!programs.some((p) => p.prog.slug === slug)) {
-      die(`programa '${slug}' não existe em docs/programs/ — programas: ${programs.map((p) => p.prog.slug).join(', ') || '(nenhum)'}`);
-    }
-    programs = programs.filter((p) => p.prog.slug === slug);
-  }
-  const L = [];
-  L.push('=== Próximo trabalho ===');
-  // seção PROGRAMAS (ordem = dependências)
-  const progLines = [];
-  for (const { prog, state } of programs) {
-    for (const id of state.ready) progLines.push(`  ▶ pronto:   ${id} (programa ${prog.slug})`);
-    for (const id of state.active) {
-      const owner = claimOwner(root, id);
-      progLines.push(`  ⏳ ativo:    ${id} (programa ${prog.slug})${owner ? ` [${owner}]` : ''}`);
-    }
-    for (const b of state.blocked) progLines.push(`  🔒 bloqueado: ${b.id} (programa ${prog.slug} — aguarda ${b.waits.join(', ')})`);
-    for (const id of state.paused) progLines.push(`  ⏸ pausado:  ${id} (programa ${prog.slug} — retomar: specctl resume ${id})`);
-  }
-  if (progLines.length) {
-    L.push('');
-    L.push('PROGRAMAS (ordem = dependências):');
-    L.push(...progLines);
-  }
-  // seção ROADMAP (ordem = docs/ROADMAP.md) — só quando não filtrando por programa
-  if (!flags.program && (model.roadmap.next || model.roadmap.later.length)) {
-    L.push('');
-    L.push('ROADMAP (ordem = docs/ROADMAP.md):');
-    if (model.roadmap.next) L.push(`  ▶ próximo:  ${model.roadmap.next}`);
-    if (model.roadmap.later.length) L.push(`  · depois:   ${model.roadmap.later.join(', ')}`);
-  }
-  // seção BACKLOG NÃO-PRIORIZADO (órfãs) — só quando não filtrando por programa
-  if (!flags.program && model.orphans.length) {
-    L.push('');
-    L.push('BACKLOG NÃO-PRIORIZADO (future sem programa e fora do ROADMAP — defina ordem em docs/ROADMAP.md):');
-    L.push(`  ${model.orphans.join(', ')}`);
-  }
-  // tudo vazio
-  const hasContent = progLines.length || (!flags.program && (model.roadmap.next || model.roadmap.later.length || model.orphans.length));
-  if (!hasContent) {
-    if (flags.program) L.push('\nNada pendente neste programa: todos os nós estão concluídos ou pausados.');
-    else L.push('\nNada pendente: docs/future/ vazio e nenhum programa aberto.');
-  }
-  out(L.join('\n'));
-  process.exit(0);
-}
-// owner do claim de um SPEC ativo (docs/claims/<id>.md), se houver — senão null
-function claimOwner(root, id) {
-  const fp = claimPath(root, id);
-  if (!exists(fp)) return null;
-  const owner = (/^\*\*Owner:\*\*\s*(.*)$/m.exec(readSafe(fp)) || [])[1] || '';
-  return owner.trim() || null;
-}
-
-function cmdCapsule() {
-  const root = findRoot(process.cwd());
-  if (!root) process.exit(0);
-  const man = manifest(root);
-  const act = activeSpecs(root);
-  let activePart = '—';
-  if (act.length === 1) {
-    const info = specSummary(root, act[0]);
-    activePart = `${act[0].id}${info.feats.length ? ` (${info.feats.join(', ')})` : ''}`;
-  } else if (act.length > 1) {
-    activePart = `${act.map((s) => s.id).join(', ')} — MÚLTIPLAS: escolha 1 no prompt`;
-  }
-  // interop inline: a cápsula É o mecanismo da substituição de caminho (rules/interop.md) — skills prd
-  // escrevem na pasta da SPEC, não em tasks/prd-*/; só injeta com SPEC ativa única (senão ambíguo)
-  const inlineNote = man.interop === 'inline' && act.length === 1
-    ? ` · WORKSPACE: docs/active/${act[0].id}/ — substitua ./tasks/prd-<slug>/ por este caminho em TODOS os passos (leitura E escrita)`
-    : '';
-  const teamPart = man.team === 'multi' ? ' · team=multi' : '';
-  let cap = `NOW=${now()} · ACTIVE=${activePart} · workspace=${man.interop || 'none'}${teamPart}${inlineNote} · bans: R.6.2/append-only/main-limpa/tmp · classifique na 1ª linha: [continuidade|nova|livre]`;
-  if (bytesOf(cap) > 800) {
-    activePart = act.length ? act[0].id : '—';
-    cap = `NOW=${now()} · ACTIVE=${activePart} · workspace=${man.interop || 'none'}${teamPart}${inlineNote} · bans: R.6.2/append-only/main-limpa/tmp · classifique na 1ª linha: [continuidade|nova|livre]`;
-  }
-  out(cap);
-  process.exit(0);
-}
-function cmdStamp() {
-  const root = requireRoot();
-  const commit = git(['rev-parse', '--short', 'HEAD'], root);
-  const branch = git(['rev-parse', '--abbrev-ref', 'HEAD'], root);
-  out(`NOW=${now()} · commit=${commit} · branch=${branch}`);
-}
-
-// ---------------------------------------------------------------- verify
-
-function cmdVerify(pos, flags) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  const mainPath = P(spec.dir, 'main.md');
-  const pm = parseMain(read(mainPath));
-  const crit = getCriteria(pm);
-  if (!crit) die(`${spec.id}: sem seção "## Critério de aceite"`);
-  const targets = crit.filter((c) => {
-    const m = /\|\s*verify:\s*`([^`]+)`/.exec(c.raw);
-    if (!m || m[1].includes('<')) return false;
-    return flags.all ? true : !c.checked;
-  });
-  if (!targets.length) { out('nada a verificar — nenhum critério pendente com `verify:` executável (use --all para reverificar)'); process.exit(0); }
-  const short = git(['rev-parse', '--short', 'HEAD'], root); // exige git: evidência registra commit
-  const lines = norm(read(mainPath)).split('\n');
-  let fails = 0;
-  const summary = [];
-  for (const c of targets) {
-    const cmd = /\|\s*verify:\s*`([^`]+)`/.exec(c.raw)[1];
-    process.stdout.write(`verify: ${truncate(c.text, 60)}\n  $ ${cmd}\n`);
-    let ok = false, detail = '';
-    try { execSync(cmd, { cwd: root, stdio: 'pipe', timeout: 300000 }); ok = true; }
-    catch (e) { detail = truncate(String(e.stderr || e.stdout || e.message || ''), 300); }
-    if (ok) {
-      let line = lines[c.line];
-      line = line.replace(/\s*\(\d{4}-\d{2}-\d{2} \d{2}:\d{2}, commit `[^`]*`, verify: exit 0\)/, '');
-      const vm = /^(\s*-\s*)\[(?: |x|X)\]\s*(.*?)(\s*\|\s*verify:.*)$/.exec(line);
-      if (vm) lines[c.line] = `${vm[1]}[x] ${vm[2]} (${now()}, commit \`${short}\`, verify: exit 0)${vm[3]}`;
-      process.stdout.write('  PASS — marcado [x] com evidência\n');
-      summary.push(`PASS: ${truncate(c.text, 60)}`);
-    } else {
-      fails++;
-      process.stdout.write(`  FAIL — critério permanece [ ]\n${detail ? '  ' + detail + '\n' : ''}`);
-      summary.push(`FAIL: ${truncate(c.text, 60)}`);
-    }
-  }
-  writeFile(mainPath, lines.join('\n'));
-  appendLog(spec.dir, 'nota', `verify: ${targets.length - fails}/${targets.length} critérios passaram (commit \`${short}\`)`, summary.map((s) => `- ${s}`).join('\n'));
-  // n/n evidenciados → antecipa a descoberta do fechamento (A1)
-  const afterCrit = getCriteria(parseMain(lines.join('\n'))) || [];
-  if (!fails && afterCrit.length && afterCrit.every((c) => c.checked || ACEITO_RE.test(c.raw))) {
-    out(`próximo: node scripts/specctl.mjs close ${spec.id} --dry`);
-  }
-  process.exit(fails ? 1 : 0);
-}
-
-// ---------------------------------------------------------------- scribe e fechamento (v4.1 — Pilares A/B)
-
-// B1+ — rodapé factual de máquina para entradas de LOG (2 chamadas git; falha ⇒ omite silenciosamente)
-function gitFooter(root) {
-  const head = gitRun(['rev-parse', '--short', 'HEAD'], root);
-  if (!head.ok) return '';
-  const diff = gitRun(['diff', '--shortstat', 'HEAD'], root);
-  if (!diff.ok) return '';
-  const stat = diff.out.trim();
-  return stat ? `⎿ commit ${head.out}+dirty · ${stat}` : `⎿ commit ${head.out}`;
-}
-// entrada de texto do scribe: valida UTF-8, remove BOM e normaliza CRLF→LF
-function sanitizeBody(buf, label) {
-  let s;
-  try { s = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
-  catch { die(`${label}: conteúdo não é UTF-8 válido — reenvie como UTF-8 (sem BOM)`); }
-  return s.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').replace(/\s+$/, '');
-}
-
-const LOG_HELP = `uso: node scripts/specctl.mjs log <id> <tipo> "título" [--stdin|--body-file <f>]
-tipos: ${LOG_TYPES.join(' | ')}
-título: sempre 1 linha. Corpo (opcional, multilinha) por --stdin ou --body-file:
-  bash:       node scripts/specctl.mjs log SPEC-x decisão "Título" --stdin <<'EOF'
-              corpo da entrada…
-              EOF
-  PowerShell: @'
-              corpo da entrada…
-              '@ | node scripts/specctl.mjs log SPEC-x decisão "Título" --stdin
-  arquivo:    node scripts/specctl.mjs log SPEC-x decisão "Título" --body-file nota.md`;
-
-function cmdLog(pos, flags) {
-  const root = requireRoot();
-  if (!pos[0] || !pos[1] || pos[2] === undefined) die(`log exige <id> <tipo> "título".\n${LOG_HELP}`);
-  const spec = findSpec(root, pos[0]);
-  const tipo = pos[1];
-  if (!LOG_TYPES.includes(tipo)) die(`tipo inválido '${tipo}' — gramática completa dos tipos: ${LOG_TYPES.join(' | ')}\n${LOG_HELP}`);
-  const titulo = String(pos[2]);
-  if (/[\r\n]/.test(titulo)) die(`título é single-line na gramática do LOG — detalhe multilinha vai no corpo (--stdin/--body-file).\n${LOG_HELP}`);
-  if (!titulo.trim()) die(`título vazio.\n${LOG_HELP}`);
-  if (flags.stdin && flags['body-file']) die('use --stdin OU --body-file, não ambos');
-  let body = '';
-  if (flags.stdin) body = sanitizeBody(fs.readFileSync(0), 'stdin');
-  else if (flags['body-file']) {
-    const bf = path.resolve(String(flags['body-file']));
-    if (!exists(bf)) die(`--body-file: arquivo não existe: ${flags['body-file']}`);
-    body = sanitizeBody(fs.readFileSync(bf), String(flags['body-file']));
-  }
-  const stored = [body, gitFooter(root)].filter(Boolean).join('\n');
-  const heading = appendLog(spec.dir, tipo, titulo, stored);
-  // eco da entrada gravada (≤2 linhas): heading + 1ª linha do corpo/rodapé
-  out(heading);
-  const first = stored.split('\n').find((l) => l.trim());
-  if (first) out(first);
-}
-
-function cmdCheck(pos, flags) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  if (spec.phase !== 'active') die(`check: ${spec.id} está em ${spec.phase}/ — evidência de critério só em SPEC ativa`);
-  const n = parseInt(pos[1], 10);
-  const mainPath = P(spec.dir, 'main.md');
-  const pm = parseMain(read(mainPath));
-  const crit = getCriteria(pm);
-  if (!crit || !crit.length) die(`${spec.id}: seção "## Critério de aceite" sem checkboxes — nada a estampar`);
-  if (!Number.isInteger(n) || n < 1 || n > crit.length) {
-    die(`uso: node scripts/specctl.mjs check <id> <n> [--evidence "..."] — n é 1-based; ${spec.id} tem ${crit.length} critério(s)`);
-  }
-  const c = crit[n - 1];
-  if (hasVerifyTag(c.raw)) die(`critério ${n} tem verify: — rota: node scripts/specctl.mjs verify ${spec.id}`);
-  const ev = flags.evidence ? String(flags.evidence).trim() : '';
-  if (/[\r\n]/.test(ev)) die('--evidence é single-line — detalhe longo vai no LOG (specctl log) ou em evidence/');
-  if (/verify:/.test(ev)) die('check NUNCA escreve o token "verify:" — evidência executável usa: node scripts/specctl.mjs verify');
-  const lines = norm(read(mainPath)).split('\n');
-  const allClosedMsg = () => {
-    const after = getCriteria(parseMain(lines.join('\n'))) || [];
-    if (after.length && after.every((x) => x.checked || ACEITO_RE.test(x.raw))) {
-      out(`todos evidenciados — próximo: node scripts/specctl.mjs close ${spec.id} --dry`);
-    }
-  };
-  if (c.checked) {
-    out(lines[c.line].trim());
-    out(`critério ${n} já está [x] — nada a fazer`);
-    allClosedMsg();
-    process.exit(0);
-  }
-  const short = git(['rev-parse', '--short', 'HEAD'], root); // evidência registra commit (R.6)
-  const m = /^(\s*-\s*)\[ \]\s*(.*?)\s*$/.exec(lines[c.line]);
-  if (!m) die(`critério ${n}: linha fora do formato "- [ ] ..." — corrija o main.md antes de estampar`);
-  lines[c.line] = `${m[1]}[x] ${m[2]} (${now()}, commit \`${short}\`${ev ? `, evidence: ${ev}` : ''})`;
-  writeFile(mainPath, lines.join('\n'));
-  out(lines[c.line].trim());
-  allClosedMsg();
-}
-
-// medição canônica do digest (A2/2c): bytes LF-normalizados (lfText: strip CR/BOM) + comentários HTML descontados
-function digestMeasure(s) {
-  return bytesOf(lfText(s).replace(/^\uFEFF/, '').replace(/<!--[\s\S]*?-->/g, ''));
-}
-// extração estrutural (formato §3.4) — a ferramenta trunca por prioridade até caber ≤2.000B
-function genDigest(root, spec, o = {}) {
-  const pm = parseMain(readSafe(P(spec.dir, 'main.md')));
-  const f = pm.fields;
-  const titulo = ((/^# SPEC-[\d-]+:\s*(.*)$/.exec(pm.lines[0] || '') || [])[1] || '').trim();
-  const crit = getCriteria(pm) || [];
-  const done = crit.filter((c) => c.checked).length;
-  const j = norm(readSafe(P(spec.dir, 'journal.md')));
-  let onde = '—';
-  for (const m of j.matchAll(/\*\*Onde tô:\*\*\s*(.+)/g)) onde = m[1].trim(); // "Onde tô" final do SNAPSHOT
-  // "Entregue" = a entrada [conclusão] do LOG (autoritativa, escrita no fechamento) tem prioridade sobre o "Onde tô"
-  // do SNAPSHOT — que pode estar stale (placeholder do template) numa SPEC fechada só via scribe. Bug achado no bench porte-P.
-  let conclusao = '';
-  for (const m of j.matchAll(/^## \d{4}-\d{2}-\d{2} \d{2}:\d{2} — (?:\[MARCO\] )?\[conclusão\]\s*(.+)$/gm)) conclusao = m[1].trim();
-  if (SNAP_PLACEHOLDER.test(onde) || onde === '—') onde = conclusao || (SNAP_PLACEHOLDER.test(onde) ? '(ver critérios/decisões)' : onde);
-  const dec = [];
-  for (const m of j.matchAll(/^## \d{4}-\d{2}-\d{2} \d{2}:\d{2} — (?:\[MARCO\] )?\[decisão\]\s*(.+)$/gm)) dec.push(truncate(m[1], 100));
-  const porte = (f.Porte || 'M').toUpperCase();
-  const cfField = (f['Commit final'] || '—').trim();
-  const commitFinal = cfField !== '—' ? cfField : (o.commitFinal || '—');
-  const ccField = (f['Concluída'] || '—').trim();
-  const concluida = ccField !== '—' ? ccField : (o.concluida || '—');
-  let resumo = (f.Resumo || '—').trim();
-  let entregue = onde;
-  let decs = dec.slice(0, 8);
-  const build = () => {
-    if (porte === 'P') { // porte P: 3-5 linhas, sem passo do modelo
-      return `# Digest — ${spec.id}\n${DIGEST_STUB_NOTE}\n**Resumo:** ${resumo} · **Features:** ${f.Features || '—'} · **Commit final:** ${commitFinal}\n**Entregue:** ${entregue} (critérios ${done}/${crit.length}, concluída ${concluida})\n`;
-    }
-    const L = [`# Digest — ${spec.id}${titulo ? `: ${truncate(titulo, 80)}` : ''}`, DIGEST_STUB_NOTE, ''];
-    L.push(`**Resumo:** ${resumo}`);
-    L.push(`**Porte:** ${porte} · **Features:** ${f.Features || '—'} · **Criada:** ${f.Criada || '—'} · **Concluída:** ${concluida}`);
-    L.push(`**Critérios:** ${done}/${crit.length} fechados · **Commit final:** ${commitFinal}`);
-    L.push(`**Entregue:** ${entregue}`);
-    if (decs.length) { L.push('**Decisões:**'); for (const d of decs) L.push(`- ${d}`); }
-    L.push('');
-    L.push('_Contexto completo: journal.md + main.md nesta pasta._');
-    return L.join('\n') + '\n';
-  };
-  let txt = build();
-  while (digestMeasure(txt) > 2000) { // nunca devolve o corte pro modelo: decisões → entregue → resumo
-    if (decs.length) decs.pop();
-    else if (entregue.length > 60) entregue = truncate(entregue, Math.max(60, Math.floor(entregue.length / 2)));
-    else if (resumo.length > 60) resumo = truncate(resumo, Math.max(60, Math.floor(resumo.length / 2)));
-    else break;
-    txt = build();
-  }
-  while (digestMeasure(txt) > 2000) txt = txt.slice(0, -16); // salvaguarda dura da garantia
-  if (!txt.endsWith('\n')) txt += '\n';
-  return txt;
-}
-function cmdDigest(pos, flags) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  const dgPath = P(spec.dir, 'digest.md');
-  const rel = relOf(root, dgPath);
-  if (flags.stdin || flags.file) { // refino do modelo: re-validado com resposta acionável
-    if (flags.stdin && flags.file) die('use --stdin OU --file, não ambos');
-    let raw;
-    if (flags.stdin) raw = fs.readFileSync(0);
-    else {
-      const fsrc = path.resolve(String(flags.file));
-      if (!exists(fsrc)) die(`--file: arquivo não existe: ${flags.file}`);
-      raw = fs.readFileSync(fsrc);
-    }
-    let txt = sanitizeBody(raw, flags.stdin ? 'stdin' : String(flags.file));
-    if (!txt.endsWith('\n')) txt += '\n';
-    const b = digestMeasure(txt);
-    if (b > 2000) die(`digest recusado: ${b}B > 2000B: corte ~${b - 2000}B e reenvie (medição LF, comentários HTML descontados)`);
-    writeFile(dgPath, txt);
-    out(`digest gravado: ${b}B (≤2000) — ${rel}`);
-    return;
-  }
-  if (exists(dgPath) && !flags.fix) {
-    const b = digestMeasure(read(dgPath));
-    if (b > 2000) die(`digest.md existe com ${b}B > 2000B — re-gere dentro do cap: node scripts/specctl.mjs digest ${spec.id} --fix`);
-    die(`digest.md já existe (${b}B, dentro do cap) — refine via --stdin/--file ou re-gere: node scripts/specctl.mjs digest ${spec.id} --fix`);
-  }
-  const txt = genDigest(root, spec);
-  writeFile(dgPath, txt);
-  out(txt.replace(/\n$/, ''));
-  out(`\ndigest: ${digestMeasure(txt)}B (≤2000) — gravado em ${rel}`);
-}
-
-// ---- rollup: ferramenta MANUAL/opcional (não é enforcement) — move blocos INTEIROS antigos p/ .history.md até a feature caber no alvo, para enxugar o auto-load N1 quando o AUTOR quiser. Tamanho de feature não é lintado nem bloqueado.
-const FEATURE_CAP = 8000; // alvo do rollup manual, não um teto lintado
-const ROLLUP_ELIG_RE = /delta de estado|hist[óo]rico/i;
-const ROLLUP_LIVE_RE = /decis[õo]es arquiteturais ativas|^\s*estado atual/i;
-function featurePathOf(root, area) { return P(root, 'docs', 'features', ...area.split('/')) + '.md'; }
-// blocos line-oriented elegíveis: itens de lista COM SPEC-id em seções de delta/histórico ou gotchas;
-// NUNCA em "Decisões arquiteturais ativas"/"Estado atual" (conteúdo vivo) — ordenados do mais antigo
-function rollupBlocks(lines) {
-  const blocks = [];
-  let h2 = '', h3 = '';
-  for (let i = 0; i < lines.length; i++) {
-    const hm = /^(#{2,3})\s+(.*)$/.exec(lines[i]);
-    if (hm) { if (hm[1].length === 2) { h2 = hm[2]; h3 = ''; } else h3 = hm[2]; continue; }
-    if (!/^-\s/.test(lines[i])) continue;
-    const eligible = ROLLUP_ELIG_RE.test(h3) || ROLLUP_ELIG_RE.test(h2) || /^gotchas/i.test(h2);
-    const live = (ROLLUP_LIVE_RE.test(h2) || ROLLUP_LIVE_RE.test(h3)) && !ROLLUP_ELIG_RE.test(h3);
-    if (!eligible || live) continue;
-    let j = i + 1;
-    while (j < lines.length && !/^-\s/.test(lines[j]) && !/^#{1,6}\s/.test(lines[j]) && /^\s+\S/.test(lines[j])) j++;
-    const text = lines.slice(i, j).join('\n');
-    const ids = [...text.matchAll(/\bSPEC-(\d{8}-\d{4})/g)].map((m) => m[1]);
-    if (ids.length) blocks.push({ start: i, end: j, key: ids.sort()[0], text });
-    i = j - 1;
-  }
-  return blocks.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.start - b.start));
-}
-function rollupArea(root, area) {
-  const fp = featurePathOf(root, area);
-  if (!exists(fp)) die(`docs/features/${area}.md não existe — áreas em docs/INDEX.md`);
-  const lines = norm(read(fp)).split('\n');
-  const rebuild = (removed) => lines.filter((_, i) => !removed.has(i)).join('\n').replace(/\n{3,}/g, '\n\n');
-  let content = rebuild(new Set());
-  if (lfBytes(content) <= FEATURE_CAP) return { moved: 0, bytes: lfBytes(content), fit: true };
-  const removed = new Set();
-  const movedBlocks = [];
-  for (const b of rollupBlocks(lines)) {
-    if (lfBytes(content) <= FEATURE_CAP) break;
-    for (let i = b.start; i < b.end; i++) removed.add(i);
-    movedBlocks.push(b);
-    content = rebuild(removed);
-  }
-  const bytes = lfBytes(content);
-  if (movedBlocks.length) {
-    const histPath = fp.replace(/\.md$/, '.history.md');
-    let hist = exists(histPath) ? norm(read(histPath))
-      : `# History — ${area}\n\n> Rollup de docs/features/${area}.md (R.16): blocos movidos pelo specctl, do mais antigo ao mais novo. Não reintegrar — o conteúdo vivo continua na feature.\n`;
-    if (!hist.endsWith('\n')) hist += '\n';
-    hist += `\n## Rollup ${now()} (${movedBlocks.length} bloco(s))\n\n${movedBlocks.map((b) => b.text).join('\n')}\n`;
-    writeFile(histPath, hist);
-    writeFile(fp, content.endsWith('\n') ? content : content + '\n');
-  }
-  return { moved: movedBlocks.length, bytes, fit: bytes <= FEATURE_CAP };
-}
-function cmdRollup(pos) {
-  const root = requireRoot();
-  const area = pos[0];
-  if (!area) die('uso: node scripts/specctl.mjs rollup <area> — move blocos antigos p/ docs/features/<area>.history.md até ≤8.000B');
-  const r = rollupArea(root, area);
-  out(`rollup: ${r.moved} bloco(s) → docs/features/${area}.history.md${r.moved ? '' : ' (nada movido)'}`);
-  out(r.fit
-    ? `docs/features/${area}.md: ${r.bytes} bytes (≤${FEATURE_CAP})`
-    : `docs/features/${area}.md: ${r.bytes} bytes — mínimo atingível sem tocar seções vivas (> ${FEATURE_CAP}); reduza "Estado atual"/"Decisões arquiteturais ativas" manualmente`);
-}
-
-// ---- Porte com dente (D2): escalate one-way; rebaixar exige citação literal do usuário
-const PORTE_RANK = { P: 1, M: 2, G: 3 };
-function cmdEscalate(pos) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  if (spec.phase === 'archive' || spec.phase === 'discard') die(`escalate: ${spec.id} está em ${spec.phase}/ — Porte só muda em SPEC aberta`);
-  const alvo = String(pos[1] || '').toUpperCase();
-  if (!['M', 'G'].includes(alvo)) die('uso: node scripts/specctl.mjs escalate <id> <M|G> (one-way: P→M→G)');
-  const mainPath = P(spec.dir, 'main.md');
-  const cur = (parseMain(read(mainPath)).fields.Porte || 'M').toUpperCase();
-  if (!PORTE_RANK[cur]) die(`Porte atual inválido no main.md: '${cur}' — corrija para P | M | G`);
-  if (PORTE_RANK[alvo] <= PORTE_RANK[cur]) {
-    die(`escalate é ONE-WAY (P→M→G): ${cur} → ${alvo} não é escalação. Rebaixar é decisão do USUÁRIO: node scripts/specctl.mjs deescalate ${spec.id} <P|M> --cita "citação literal do usuário"`);
-  }
-  writeFile(mainPath, setField(read(mainPath), 'Porte', alvo));
-  appendLog(spec.dir, 'nota', `Porte escalado ${cur} → ${alvo}`, gitFooter(root));
-  out(`Porte: ${cur} → ${alvo} (${spec.id}) — [nota] de escalação registrada no LOG`);
-}
-function cmdDeescalate(pos, flags) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  if (spec.phase === 'archive' || spec.phase === 'discard') die(`deescalate: ${spec.id} está em ${spec.phase}/ — Porte só muda em SPEC aberta`);
-  const alvo = String(pos[1] || '').toUpperCase();
-  if (!['P', 'M'].includes(alvo)) die('uso: node scripts/specctl.mjs deescalate <id> <P|M> --cita "citação literal do usuário"');
-  const cita = flags.cita ? String(flags.cita).trim() : '';
-  if (!cita) die('deescalate exige --cita "citação literal do usuário" — rebaixar Porte é decisão do USUÁRIO (padrão aceito-incompleto), nunca do agente');
-  const mainPath = P(spec.dir, 'main.md');
-  const cur = (parseMain(read(mainPath)).fields.Porte || 'M').toUpperCase();
-  if (PORTE_RANK[alvo] >= PORTE_RANK[cur]) die(`deescalate rebaixa o Porte: ${cur} → ${alvo} não é rebaixamento — para subir use: node scripts/specctl.mjs escalate ${spec.id} ${alvo}`);
-  writeFile(mainPath, setField(read(mainPath), 'Porte', alvo));
-  const body = [`[aceito-incompleto: "${cita.replace(/"/g, "'")}" ${now()}]`, gitFooter(root)].filter(Boolean).join('\n');
-  appendLog(spec.dir, 'nota', `Porte rebaixado ${cur} → ${alvo} (autorizado pelo usuário)`, body);
-  out(`Porte: ${cur} → ${alvo} (${spec.id}) — citação do usuário registrada no LOG`);
-}
-
-// ---- close (A1): stage → validate-ALL → apply (all-or-nothing, idempotente)
-// STAGE: zero mutação — separa bloqueios (exigem humano/modelo) de passos automatizáveis
-function closeStage(root, spec) {
-  const pm = parseMain(read(P(spec.dir, 'main.md')));
-  const crit = getCriteria(pm) || [];
-  const blockers = [], autos = [];
-  let verifyPending = 0;
-  if (!crit.length) blockers.push('seção "## Critério de aceite" sem checkboxes — contrato R.6.2 vazio');
-  crit.forEach((c, i) => {
-    const n = i + 1;
-    if (hasVerifyTag(c.raw)) {
-      const m = /\|\s*verify:\s*`([^`]+)`/.exec(c.raw);
-      const runnable = m && !m[1].includes('<');
-      if (!c.checked && !ACEITO_RE.test(c.raw)) {
-        if (runnable) { verifyPending++; autos.push(`critério ${n} com verify: pendente — será executado no close`); }
-        else blockers.push(`critério ${n} com verify: placeholder — preencha o comando real (ou fluxo R.6.2): "${truncate(c.text, 50)}"`);
-      }
-    } else if (!c.checked && !ACEITO_RE.test(c.raw)) {
-      blockers.push(`critério ${n} aberto sem evidência: "${truncate(c.text, 50)}" — rota: node scripts/specctl.mjs check ${spec.id} ${n} ou fluxo R.6.2 (item a item, só o USUÁRIO aceita incompleto)`);
-    } else if (c.checked && !hasTs(c.raw)) {
-      blockers.push(`critério ${n} [x] sem timestamp (R.6): "${truncate(c.text, 50)}" — evidencie via check/verify`);
-    }
-  });
-  const jp = P(spec.dir, 'journal.md');
-  const jtxt = exists(jp) ? norm(readSafe(jp)) : '';
-  if (!jtxt || !/^## \d{4}-\d{2}-\d{2} \d{2}:\d{2} — (?:\[MARCO\] )?\[conclusão\]/m.test(jtxt)) {
-    blockers.push(`[conclusão] ausente no LOG — rota: node scripts/specctl.mjs log ${spec.id} conclusão "o que foi entregue"`);
-  }
-  // SNAPSHOT ainda em placeholder do template = não reflete a conclusão; o digest gerado herdaria o lixo ("Entregue: nada feito ainda")
-  const snapEnd = jtxt.search(/^## LOG\b/m);
-  if (SNAP_PLACEHOLDER.test(snapEnd >= 0 ? jtxt.slice(0, snapEnd) : jtxt)) {
-    blockers.push(`SNAPSHOT ainda com placeholder do template ("Onde tô/Próximo passo/Fase") — sobrescreva o SNAPSHOT refletindo a conclusão antes de fechar (o digest é gerado dele)`);
-  }
-  const feats = splitList(pm.fields.Features || '');
-  if (!feats.length) blockers.push('**Features:** vazio — R.4/R.7 exigem vínculo a feature');
-  for (const ft of feats) {
-    const r = featureConcludedOk(root, ft, spec.id);
-    if (!r.ok) blockers.push(r.why);
-  }
-  const dg = P(spec.dir, 'digest.md');
-  if (!exists(dg)) autos.push('digest.md ausente — será gerado no close (≤2.000B)');
-  else {
-    const b = digestMeasure(read(dg));
-    if (b > 2000) autos.push(`digest.md com ${b}B > 2000B — será re-gerado no close`);
-  }
-  // (sem auto-rollup de feature no close: tamanho de feature não é gerido pelo harness — rollup é manual/opcional)
-  const closeTestCmd = ((manifest(root).commands || {}).test || '').trim();
-  if (closeTestCmd) autos.push(`suíte do projeto roda 1× no close (${truncate(closeTestCmd, 40)}) — falha aborta sem mover nada`);
-  return { blockers, autos, feats, verifyPending };
-}
-// checklist ordenado (≤1,2KB) — mesmo texto no --dry e no close bloqueado (A1: --dry opcional e inofensivo)
-function checklistText(spec, st, dry) {
-  const items = [...st.blockers.map((b) => `✗ ${b}`), ...st.autos.map((a) => `▸ ${a}`)];
-  const head = `== close ${spec.id}${dry ? ' --dry' : ''} — ${items.length} pendência(s) ==`;
-  const foot = st.blockers.length
-    ? `pronto: NÃO — resolva ${st.blockers.length} bloqueio(s) (✗) e rode: node scripts/specctl.mjs close ${spec.id}`
-    : `pronto: SIM — os passos ▸ são automáticos: node scripts/specctl.mjs close ${spec.id}`;
-  const L = [head, ...items, foot];
-  let omitted = 0;
-  while (bytesOf(L.join('\n')) > 1100 && L.length > 2) { L.splice(L.length - 2, 1); omitted++; }
-  if (omitted) L.splice(L.length - 1, 0, `… +${omitted} pendência(s) omitida(s)`);
-  return L.join('\n');
-}
-function cmdClose(pos, flags) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  if (spec.phase === 'archive') { out(`close: ${spec.id} já está em docs/archive/ — nada a fazer (idempotente)`); process.exit(0); }
-  if (spec.phase === 'discard') die(`close: ${spec.id} está em discard/ — SPEC descartada não fecha`);
-  if (spec.phase === 'future') {
-    const st0 = parseMain(readSafe(P(spec.dir, 'main.md'))).fields.Status || 'draft';
-    die(`close exige SPEC em active/ — ${spec.id} está em future/ (status ${st0}). Rota: node scripts/specctl.mjs ${st0 === 'paused' ? 'resume' : 'activate'} ${spec.id}, termine o trabalho e rode o close.`);
-  }
-  const st = closeStage(root, spec);
-  if (flags.dry) { out(checklistText(spec, st, true)); process.exit(st.blockers.length ? 1 : 0); }
-  if (st.blockers.length) { out(checklistText(spec, st, false)); process.exit(1); }
-  // ---- APPLY (só chega aqui com validações ok; move p/ archive é o ÚLTIMO ato mutador)
-  const short = git(['rev-parse', '--short', 'HEAD'], root);
-  // 1. verify: pendentes (estampa evidência na hora — R.6.1; falha aborta com relato)
-  const vTotal = st.verifyPending;
-  let vPass = 0;
-  if (vTotal) {
-    const r = runCli(root, ['verify', spec.id]);
-    if (r.code !== 0) {
-      process.stderr.write(r.out.endsWith('\n') ? r.out : r.out + '\n');
-      die(`close ABORTADO: verify falhou (relato acima). Critérios aprovados mantêm a evidência estampada — corrija e rode o close de novo.`);
-    }
-    vPass = vTotal;
-  }
-  // 1b. suíte do projeto 1× (label test do manifesto) — a garantia que dispensa rodar suíte por critério
-  // (porte P nunca roda teste até aqui; é ESTE passo que impede arquivar sem nenhum teste ter rodado).
-  // Label vazio = capacidade inexistente: N/A reportado no atestado, nunca PASS silencioso nem bloqueio.
-  const testCmd = ((manifest(root).commands || {}).test || '').trim();
-  let testNote = 'N/A (sem label test)';
-  if (testCmd) {
-    process.stdout.write(`suite: $ ${testCmd}\n`);
-    try { execSync(testCmd, { cwd: root, stdio: 'pipe', timeout: 600000 }); testNote = 'PASS'; }
-    catch (e) {
-      const detail = truncate(String(e.stdout || '') + String(e.stderr || e.message || ''), 1500);
-      process.stderr.write(detail.endsWith('\n') ? detail : detail + '\n');
-      die(`close ABORTADO: suíte do projeto falhou (${testCmd}). Corrija e rode o close de novo — nada foi movido.`);
-    }
-  }
-  // 2. digest gerado+MEDIDO (A2) — commit/data finais injetados na extração
-  const dgPath = P(spec.dir, 'digest.md');
-  if (!exists(dgPath) || digestMeasure(read(dgPath)) > 2000) {
-    writeFile(dgPath, genDigest(root, spec, { commitFinal: `\`${short}\``, concluida: now() }));
-  }
-  const dgBytes = digestMeasure(read(dgPath));
-  // 3. (sem rollup automático de feature: tamanho de feature não é gerido no close — rollup é manual via specctl rollup <area>)
-  // 4. estampa Commit final (Status/Concluída na cauda compartilhada)
-  writeFile(P(spec.dir, 'main.md'), setField(read(P(spec.dir, 'main.md')), 'Commit final', `\`${short}\``));
-  // base/branch p/ o menu de finalização (lê o claim ANTES do archive, que o remove)
-  const curBranch = currentBranch(root) || '—';
-  let baseBranch = '—';
-  const cp0 = claimPath(root, spec.id);
-  if (exists(cp0)) { const mb = /^\*\*Base:\*\*\s*(.+)$/m.exec(read(cp0)); if (mb) baseBranch = mb[1].trim(); }
-  if (baseBranch === '—') baseBranch = detectBaseBranch(root, curBranch);
-  // 5-6. move active/→archive/ + índices (reusa a cauda do archive)
-  archiveApply(root, spec);
-  // 7. lint + audit UMA vez (mata o sweep ritual)
-  const { E, W } = runLint(root);
-  const AE = [], AW = [];
-  auditBase(root, AE, AW);
-  // atestado consolidado (≤30 linhas)
-  out(`== close ${spec.id} — atestado ==`);
-  out(`verify ${vPass}/${vTotal} · suite ${testNote} · digest ${dgBytes}B · lint ${E.length}/${W.length} · audit ${AE.length}/${AW.length}`);
-  out(`docs/archive/${spec.id}`);
-  if (E.length || AE.length) {
-    for (const e of [...E, ...AE].slice(0, 10)) process.stderr.write(`ERRO  ${e.f}: ${e.m}\n`);
-    out('ATENÇÃO: lint/audit reportaram erro(s) acima — corrija antes do commit');
-    process.exit(1);
-  }
-  out('nada mais a rodar · commit: git add -A && git commit');
-  // menu de FINALIZAÇÃO git — o MODELO pergunta e executa; specctl NUNCA faz merge/push/delete sozinho
-  out(`— finalização (o modelo PERGUNTA ao usuário e executa; nada automático) — branch ${curBranch} · base ${baseBranch}`);
-  out(`  1. commitar; depois: (a) merge direto em ${baseBranch}  OU  (b) push + abrir PR para ${baseBranch}`);
-  out(`  2. voltar (checkout) para ${baseBranch} e git pull?`);
-  out(`  3. deletar a branch de trabalho ${curBranch}?`);
-}
-
-// ---------------------------------------------------------------- adopt-workspace / entrypoints
-
-function cmdAdoptWorkspace(pos) {
-  const root = requireRoot();
-  const spec = findSpec(root, pos[0]);
-  const pm = parseMain(read(P(spec.dir, 'main.md')));
-  const ws = (pm.fields.Workspace || '—').trim();
-  if (ws === 'inline') { out('workspace inline — artefatos já vivem na pasta da SPEC, nada a adotar'); process.exit(0); }
-  if (!ws || ws === '—') die(`${spec.id} sem **Workspace:** declarado no main.md — nada a adotar (modo external registra ex.: tasks/prd-<slug>/)`);
-  const src = path.resolve(root, ws);
-  if (!isDir(src)) die(`workspace declarado não existe: ${ws}`);
-  let count = 0;
-  const skip = new Set(['tmp', 'node_modules', '.git']);
-  fs.cpSync(src, spec.dir, {
-    recursive: true, force: true,
-    filter: (s) => {
-      const b = path.basename(s);
-      if (skip.has(b)) return false;
-      try { if (fs.statSync(s).isFile()) count++; } catch { /* contagem best-effort */ }
-      return true;
-    },
-  });
-  appendLog(spec.dir, 'nota', `adopt-workspace: snapshot de ${ws} copiado para a pasta da SPEC (${count} arquivo(s)) — workspace original preservado`);
-  out(`adotado: ${count} arquivo(s) de ${ws} → ${relOf(root, spec.dir)} (snapshot pré-archive; o workspace NÃO foi movido)`);
-}
-
-function projectName(root) {
-  try {
-    const pkg = JSON.parse(readSafe(P(root, 'package.json')) || '{}');
-    if (pkg.name) return pkg.name;
-  } catch { /* sem package.json válido */ }
-  return path.basename(root);
-}
-// Alinhado byte a byte com templates/CLAUDE.md e templates/AGENTS.md (placeholders resolvidos):
-// nome preservado do H1 existente, desc/stack preservados no bloco projeto, comandos re-renderizados do manifesto.
-function entrypointContent(kind, root, man) {
-  const existing = readSafe(P(root, kind));
-  const nameM = /^# (?:CLAUDE|AGENTS)\.md — (.+)$/m.exec(existing);
-  const name = (nameM && nameM[1].trim()) || projectName(root);
-  const cmds = Object.entries(man.commands || {}).filter(([, v]) => v).map(([k, v]) => `- ${k}: \`${v}\``).join('\n')
-    || '- (defina os labels em docs/.spec-system.json → commands)';
-  const bm = new RegExp(`${escRe(PROJ_INI)}[\\s\\S]*?${escRe(PROJ_FIM)}`).exec(existing);
-  const projBlock = bm ? bm[0] : `${PROJ_INI}\n## Projeto\n\n(descreva o projeto em 1-2 frases)\n\n**Stack:** —\n${PROJ_FIM}`;
-  const isAgents = kind === 'AGENTS.md';
-  const r9 = `**R.9 — 1ª linha de TODA resposta = classificação:** \`[continuidade: SPEC-x]\` (trabalho de SPEC existente) | \`[nova]\` (demanda que muda comportamento/código do produto → exige SPEC) | \`[livre]\` (pergunta, análise, leitura, config de ferramenta, bump de harness — nada que altere o produto; sem SPEC). Ambíguo? PERGUNTE.${isAgents ? '' : ' `/spec` abre os fluxos guiados.'}`;
-  const semHooks = isAgents ? `
-## Sem hooks? (CLIs sem suporte)
-
-- Início de CADA sessão: rode \`node scripts/specctl.mjs brief\` e cole o output.
-- Gatilhos \`/spec\`: "inicie uma spec: <demanda>" · "feche a spec" · "status das specs" · "pause/retome a SPEC-x".
-- Antes do PR: \`specctl lint\` e \`audit\`. O CI (docs-gate) é o piso universal.
-` : '';
-  const labelsNote = `Labels \`test/typecheck/lint/dev/e2e\` espelhados em \`docs/.spec-system.json\` — ${isAgents ? '' : 'hooks, '}CI e \`verify:\` consomem de lá; não hardcode.`;
-  return `# ${kind} — ${name}
-
-> Regra dura de posicionamento: este bloco imperativo fica SEMPRE no TOPO, antes de qualquer outra seção. \`specctl entrypoints\` garante isso em regeneração/merge.
-
-## HARD BANS (TIER-0) — valem em TODA resposta
-
-1. **R.6.2** — só o USUÁRIO aceita entrega incompleta, defere ou adia (qualquer "deixar pra depois", em QUALQUER momento) — NUNCA a IA por conta própria. PERGUNTE item a item (implementar agora / SPEC nova / aceitar gap), com citação do usuário.
-2. **LOG append-only** — NUNCA editar entradas antigas do \`## LOG\` do journal.md; correção = nova entrada.
-3. **\`docs/active/\` VAZIO em \`main\`** — SPEC ativa vive só em branch (CI bloqueia).
-4. **Temporários na pasta da SPEC** — \`tmp/\` (descartável) ou \`evidence/\` (persistente); sem SPEC → \`.scratch/\`. Nunca na raiz.
-5. **PROIBIDO varrer \`scripts/specctl.mjs\` ou re-ler \`docs/rules/*\` só para "garantir compliance"** — os gates dizem o que falta (\`close <id> --dry\`). Ler a rule DA TAREFA no momento do uso é o caminho certo, não viola este ban.
-
-${r9}
-${semHooks}
-## Estrutura docs/
-
-- \`docs/RULES.md\` — núcleo do processo (R.1–R.17); detalhe situacional em \`docs/rules/*\`
-- \`docs/features/<area>.md\` — memória viva por área · \`docs/INDEX.md\` — mapa (GERADO)
-- \`docs/active|future|archive|discard/SPEC-<ts>-<slug>/\` — main.md (contrato) + journal.md (SNAPSHOT + LOG)
-- \`docs/claims/\` — trabalho em voo visível em main · \`docs/programs/\` — DAGs de SPECs · \`docs/PROGRAMS.md\` (GERADO) + \`docs/ROADMAP.md\` — o que pegar a seguir (\`specctl next\`) · \`docs/DEFERRED.md\` (GERADO) — deferidos R.6.2
-- \`docs/TAXONOMY.md\` — áreas canônicas · \`docs/ARCHITECTURE.md\` — mapa região→feature
-- \`docs/CONSTITUTION.md\` — princípios · manifesto: \`docs/.spec-system.json\`
-
-## Comandos
-
-${cmds}
-
-${labelsNote}
-
-## Skills e quando disparar
-
-| Situação | Skill |
-|---|---|
-| Implementar contra lib/framework/API externa cuja API atual você não domina | **Context7 MCP** — confirme assinatura/versão antes de codar (se indisponível: vendor docs / WebSearch) |
-| UI / frontend / estilização | frontend-design (se instalada) |
-| Porte G — fase PRD (se pipeline instalado) | cria-prd |
-| Fases seguintes (se instalado) | cria-techspec → criar-tasks → executar-task → executar-qa/review/bugfix |
-
-## Mapa de referências — ler SÓ no momento do uso
-
-\`docs/rules/\`: formats (criar/editar artefato) · lifecycle (transições de ciclo de vida) · programs (DAG de SPECs) · interop (workspace externo / pipeline prd) · context (compactação/orçamentos) · retrieval (archive N3) · verification (\`verify:\` e gates) · team (claims/multi-dev/onboarding) · ci (gates de CI).
-
-${projBlock}
-
----
-GERADO por \`specctl entrypoints\` — edite apenas o bloco projeto (entre marcadores).
-`;
-}
-function cmdEntrypoints() {
-  const root = requireRoot();
-  const man = manifest(root);
-  for (const kind of ['CLAUDE.md', 'AGENTS.md']) {
-    const content = entrypointContent(kind, root, man);
-    writeFile(P(root, kind), content);
-    const b = bytesOf(content);
-    const max = kind === 'AGENTS.md' ? 6200 : 6000;
-    out(`${kind}: ${b} bytes${b > max ? ` — AVISO: acima do orçamento de ${max} (R.16); reduza o bloco projeto` : ''}`);
-  }
-}
-
-// ---------------------------------------------------------------- hooks (stdin JSON; deny = exit 2)
-
-function readStdinJson() {
-  let raw = '';
-  try {
-    if (process.stdin.isTTY) return null;
-    raw = fs.readFileSync(0, 'utf8');
-  } catch { return null; }
-  if (!raw || !raw.trim()) return null;
-  try { return JSON.parse(raw); } catch { return null; }
-}
-function hookRoot(fp) {
-  return findRoot(process.cwd()) || (fp ? findRoot(path.dirname(fp)) : null);
-}
-function deny(msg) { process.stderr.write(msg + '\n'); process.exit(2); }
-
-function allowlisted(root, actList, targetId) {
-  if (!targetId) return false;
-  for (const s of actList) {
-    const al = readSafe(P(s.dir, '.allow-read'));
-    for (const line of al.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)) {
-      if (line === targetId || targetId.startsWith(line)) return true;
-    }
-  }
-  return false;
-}
-function cmdGuardRead() {
-  const input = readStdinJson();
-  if (!input) process.exit(0);
-  const tool = input.tool_name || 'Read';
-  if (!['Read', 'Grep', 'Glob'].includes(tool)) process.exit(0);
-  const ti = input.tool_input || {};
-  // Grep/Glob: porta lateral do R.8 — varrer archive/ ou journal alheio via search dribla o isolamento.
-  // Política: path apontando para dentro de archive/ (ou de SPEC não-ativa) = mesma negação do Read.
-  // Sem path (busca no repo inteiro) segue livre — o resultado lista paths; a LEITURA deles cai no guard.
-  if (tool === 'Grep' || tool === 'Glob') {
-    const sp = ti.path;
-    if (!sp) process.exit(0);
-    const root = hookRoot(sp);
-    if (!root) process.exit(0);
-    const rel = relOf(root, path.resolve(String(sp)));
-    if (rel.startsWith('..') || !rel.startsWith('docs/')) process.exit(0);
-    const act = activeSpecs(root);
-    const activeIds = new Set(act.map((s) => s.id));
-    const tm = /^docs\/(active|future|archive|discard)\/(SPEC-[^/]+)/.exec(rel);
-    const targetId = tm ? tm[2] : null;
-    if ((rel === 'docs/archive' || rel.startsWith('docs/archive/')) && !allowlisted(root, act, targetId)) {
-      deny(`[guard-read] BLOQUEADO (R.8 via ${tool}): busca dentro de docs/archive/ — N3 é acessado via digest/ARCHIVE-INDEX ou subagente (retorno ≤500 tokens).`);
-    }
-    if (targetId && !activeIds.has(targetId) && tm[1] !== 'archive' && !allowlisted(root, act, targetId)) {
-      deny(`[guard-read] BLOQUEADO (R.8 via ${tool}): busca dentro de docs/${tm[1]}/${targetId} — SPEC fora do escopo ativo (main.md/digest.md podem ser LIDOS direto; o resto via subagente ou allowlist).`);
-    }
-    process.exit(0);
-  }
-  const fp = ti.file_path;
-  if (!fp) process.exit(0);
-  const root = hookRoot(fp);
-  if (!root) process.exit(0);
-  const rel = relOf(root, path.resolve(fp));
-  const man = manifest(root);
-  // C3 (gated ≥4.1.0) — desarmar a leitura-seguro: não ler o próprio specctl.mjs "pra garantir compliance"
-  if (/(^|\/)scripts\/specctl\.mjs$/.test(rel) && revGte(man.template_revision, '4.1.0')) {
-    deny(`[guard-read] BLOQUEADO (v4.1): não leia scripts/specctl.mjs para "garantir compliance" — os gates dizem o que falta.\nUse: node scripts/specctl.mjs --help  ·  node scripts/specctl.mjs close <id> --dry`);
-  }
-  if (rel.startsWith('..') || !rel.startsWith('docs/')) process.exit(0);
-  const base = path.basename(rel);
-  if (base === 'main.md' || base === 'digest.md') process.exit(0); // sempre livres
-  const act = activeSpecs(root);
-  const activeIds = new Set(act.map((s) => s.id));
-  const tm = /^docs\/(active|future|archive|discard)\/(SPEC-[^/]+)\//.exec(rel);
-  const targetId = tm ? tm[2] : null;
-  const activeHint = act.length ? act[0].id : '<SPEC-ativa>';
-  const exitMsg = (motivo) =>
-    `[guard-read] BLOQUEADO (R.8 — isolamento entre SPECs): ${rel}\n` +
-    `Motivo: ${motivo}.\n` +
-    `Saídas: (1) leia o digest correspondente (digest.md é livre) ou docs/ARCHIVE-INDEX.md; ` +
-    `(2) delegue a leitura a um SUBAGENTE e receba um resumo (≤500 tokens); ` +
-    `(3) allowlist: adicione a linha '${targetId || '<SPEC-id>'}' em docs/active/${activeHint}/.allow-read.`;
-  if (rel.startsWith('docs/archive/')) {
-    if (allowlisted(root, act, targetId)) process.exit(0);
-    deny(exitMsg('conteúdo de docs/archive/ — N3 é acessado via digest/ARCHIVE-INDEX ou subagente'));
-  }
-  if (['journal.md', 'state.md', 'memory.md'].includes(base) && targetId && !activeIds.has(targetId)) {
-    if (allowlisted(root, act, targetId)) process.exit(0);
-    deny(exitMsg(`${base} pertence a SPEC fora do escopo ativo (ativa: ${act.map((s) => s.id).join(', ') || 'nenhuma'})`));
-  }
-  if (man.policy === 'strict') {
-    const freeRoots = ['docs/RULES.md', 'docs/rules/', 'docs/INDEX.md', 'docs/ARCHIVE-INDEX.md', 'docs/TAXONOMY.md', 'docs/ARCHITECTURE.md', 'docs/CONSTITUTION.md', 'docs/BOARD.md', 'docs/claims/', 'docs/programs/', 'docs/.spec-system.json'];
-    const isFree = freeRoots.some((r) => rel === r || rel.startsWith(r));
-    const isOwnSpec = targetId && activeIds.has(targetId);
-    if (!isFree && !isOwnSpec) {
-      out(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: `policy=strict: leitura N1 de ${rel} exige confirmação do usuário (R.10 estrito). main.md/digest.md são sempre livres.` } }));
-      process.exit(0);
-    }
-  }
-  process.exit(0);
-}
-
-const TEMP_EXTS = ['.png', '.tmp', '.log'];
-const TEMP_PREFIX = /^(dump|trace)/i;
-function isTempName(base) { return TEMP_EXTS.includes(path.extname(base).toLowerCase()) || TEMP_PREFIX.test(base); }
-function inAllowedTempDir(rel) {
-  return rel.includes('/tmp/') || rel.startsWith('tmp/') ||
-    rel.includes('/evidence/') || rel.startsWith('evidence/') ||
-    rel.includes('/.scratch/') || rel.startsWith('.scratch/') ||
-    rel.includes('/intake/');
-}
-// entradas NOVAS no ## LOG (heading datado com [tipo]) presentes em newText e ausentes em oldText
-function newLogHeadings(newText, oldText) {
-  const re = /^## \d{4}-\d{2}-\d{2} \d{2}:\d{2} — \[/gm;
-  const nt = String(newText), ot = String(oldText), found = [];
-  for (const m of nt.matchAll(re)) {
-    let end = nt.indexOf('\n', m.index); if (end < 0) end = nt.length;
-    const line = nt.slice(m.index, end);
-    if (!ot.includes(line)) found.push(line);
+  const balanced = (masked.match(/[([]/g) ?? []).length === (masked.match(/[)\]]/g) ?? []).length;
+  if (balanced && WHOLE_STATEMENT.test(masked)) found.push({ text: python ? `${/^\s*/.exec(line)[0]}pass` : '', what: 'linha apagada' });
+  if (!found.length) {
+    const condition = /\bif \((.+)\)(?= (?:\{|return|throw))/.exec(masked);
+    if (condition) found.push({ text: `${line.slice(0, condition.index)}if (!(${line.slice(condition.index + 4, condition.index + 4 + condition[1].length)}))${line.slice(condition.index + 5 + condition[1].length)}`, what: 'condição invertida' });
   }
   return found;
 }
-// ---- sinal de contexto (doutrina "quando compactar" de rules/context.md virando sinal — v4.1.1) ----
-// Lê o último `usage` do transcript (só o tail, barato) e, quando o contexto REAL cruza o limiar
-// da janela, injeta additionalContext sugerindo /compact na PRÓXIMA fronteira de fase. Nunca
-// bloqueia; estado por sessão em os.tmpdir re-lembra só a cada +60k de crescimento (buckets).
-const CTX_WIN_STD = 200000, CTX_WIN_1M = 1000000;
-const CTX_TH_STD = 160000, CTX_TH_1M = 250000, CTX_STEP = 60000;
-function ctxLatestTokens(transcriptPath) {
-  if (!transcriptPath || typeof transcriptPath !== 'string') return null;
-  let fd;
-  try { fd = fs.openSync(transcriptPath, 'r'); } catch { return null; }
-  try {
-    const size = fs.fstatSync(fd).size;
-    const start = Math.max(0, size - 256 * 1024);
-    const buf = Buffer.alloc(size - start);
-    const n = fs.readSync(fd, buf, 0, buf.length, start);
-    const lines = buf.toString('utf8', 0, n).split('\n');
-    for (let i = lines.length - 1; i >= (start > 0 ? 1 : 0); i--) { // linha 0 de tail truncado = JSON parcial
-      const line = lines[i].trim(); if (!line) continue;
-      let rec; try { rec = JSON.parse(line); } catch { continue; }
-      const u = rec && rec.message && rec.message.usage;
-      if (!u || typeof u !== 'object') continue;
-      const t = (Number.isFinite(u.input_tokens) ? u.input_tokens : 0)
-        + (Number.isFinite(u.cache_read_input_tokens) ? u.cache_read_input_tokens : 0)
-        + (Number.isFinite(u.cache_creation_input_tokens) ? u.cache_creation_input_tokens : 0);
-      if (t > 0) return { tokens: t, model: rec.message && typeof rec.message.model === 'string' ? rec.message.model : '' };
+
+/** Pastas de dependências: entram na cópia por atalho. O resto que o git ignora só entra se for pequeno, e nunca um .env. */
+const DEPENDENCIES = /(?:^|\/)(?:node_modules|\.venv|venv|vendor)$/;
+const COPY_LIMIT = { arquivos: 3000, bytes: 60_000_000 };
+
+/** Cópia do projeto para quebrar à vontade. O original nunca é tocado. */
+function makeCopy(target, files, ignored) {
+  const copy = (file) => {
+    fs.mkdirSync(path.dirname(path.join(target, file)), { recursive: true });
+    fs.copyFileSync(at(file), path.join(target, file));
+  };
+  files.forEach(copy);
+  let left = { ...COPY_LIMIT };
+  const small = (name) => {
+    const stat = fs.lstatSync(at(name));
+    if (stat.isSymbolicLink() || /(?:^|\/)\.env/.test(name)) return [];
+    if (stat.isDirectory()) return fs.readdirSync(at(name)).flatMap((entry) => (left.arquivos > 0 && left.bytes > 0 ? small(`${name}/${entry}`) : []));
+    left = { arquivos: left.arquivos - 1, bytes: left.bytes - stat.size };
+    return [name];
+  };
+  for (const name of ignored.map((item) => item.replace(/\/$/, '')).filter(exists)) {
+    if (DEPENDENCIES.test(name)) {
+      fs.mkdirSync(path.dirname(path.join(target, name)), { recursive: true });
+      fs.symlinkSync(at(name), path.join(target, name), 'junction');
+      continue;
     }
-    return null;
-  } catch { return null; } finally { try { fs.closeSync(fd); } catch { /* nunca falha o hook */ } }
-}
-function maybeSuggestCompact(input, root) {
-  try {
-    const usage = ctxLatestTokens(input.transcript_path);
-    if (!usage) return null;
-    // janela: env > manifesto (context_window) > detecção pelo transcript ([1m] no model id ou tokens>200k)
-    const envWin = Number.parseInt(process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW || '', 10);
-    const manWin = root ? Number.parseInt(String(manifest(root).context_window || ''), 10) : NaN;
-    const win = Number.isInteger(envWin) && envWin > 0 ? envWin
-      : Number.isInteger(manWin) && manWin > 0 ? manWin
-      : (usage.model.includes('[1m]') || usage.tokens > CTX_WIN_STD) ? CTX_WIN_1M : CTX_WIN_STD;
-    const rawTh = process.env.COMPACT_CONTEXT_THRESHOLD;
-    const parsedTh = Number.parseInt(rawTh || '', 10);
-    if (parsedTh === 0) return null; // COMPACT_CONTEXT_THRESHOLD=0 desliga o sinal
-    const th = Number.isInteger(parsedTh) && parsedTh > 0 ? parsedTh : (win >= CTX_WIN_1M ? CTX_TH_1M : CTX_TH_STD);
-    if (usage.tokens < th) return null;
-    const rawIv = Number.parseInt(process.env.COMPACT_CONTEXT_INTERVAL || '', 10);
-    const step = Number.isInteger(rawIv) && rawIv > 0 ? rawIv : CTX_STEP;
-    const bucket = Math.floor((usage.tokens - th) / step);
-    const sid = String(input.session_id || 'default').replace(/[^a-zA-Z0-9_-]/g, '') || 'default';
-    const stateFile = P(os.tmpdir(), `specctl-ctx-${sid}`);
-    let last = -1;
-    try { const p = parseInt(fs.readFileSync(stateFile, 'utf8').trim(), 10); if (Number.isInteger(p) && p >= 0) last = p; } catch { /* primeiro disparo */ }
-    if (bucket <= last) return null;
-    try { fs.writeFileSync(stateFile, String(bucket)); } catch { /* sem estado, sem re-lembrete — aceitável */ }
-    try { // sweep de estado >14d de outras sessões — nunca falha o hook
-      const cut = Date.now() - 14 * 864e5;
-      for (const e of fs.readdirSync(os.tmpdir())) {
-        if (!e.startsWith('specctl-ctx-') || e === `specctl-ctx-${sid}`) continue;
-        const sf = P(os.tmpdir(), e);
-        try { if (fs.statSync(sf).mtimeMs < cut) fs.rmSync(sf, { force: true }); } catch { /* ignora */ }
-      }
-    } catch { /* ignora */ }
-    const pct = Math.round((usage.tokens / win) * 100);
-    const winLabel = win >= CTX_WIN_1M ? '1M' : `${Math.round(win / 1000)}k`;
-    return `[contexto] ~${Math.round(usage.tokens / 1000)}k tokens (${pct}% da janela ${winLabel}) — na PRÓXIMA fronteira de fase: flush do SNAPSHOT/journal e /compact direcionado (tabela "Quando compactar" em docs/rules/context.md). NUNCA no meio de implementação.`;
-  } catch { return null; }
+    left = { ...COPY_LIMIT };
+    const inside = small(name);
+    if (left.arquivos >= 0 && left.bytes >= 0) inside.forEach(copy);
+  }
 }
 
-function cmdGuardWrite() {
-  const input = readStdinJson();
-  if (!input) process.exit(0);
-  const tool = input.tool_name || '';
-  if (tool && !['Write', 'Edit', 'MultiEdit'].includes(tool)) process.exit(0);
-  const ti = input.tool_input || {};
-  const fp = ti.file_path;
-  if (!fp) process.exit(0);
-  const root = hookRoot(fp);
-  if (!root) process.exit(0);
-  const rel = relOf(root, path.resolve(fp));
-  if (rel.startsWith('..')) process.exit(0);
-  const base = path.basename(rel);
-  if (['docs/INDEX.md', 'docs/ARCHIVE-INDEX.md', 'docs/PROGRAMS.md', 'docs/DEFERRED.md'].includes(rel)) {
-    deny(`[guard-write] BLOQUEADO: ${rel} é GERADO. Caminho correto: edite a fonte (features/TAXONOMY/programs/critérios) e rode: node scripts/specctl.mjs index`);
-  }
-  if (isTempName(base) && !inAllowedTempDir(rel)) {
-    const act = activeSpecs(root);
-    const hint = act.length ? `docs/active/${act[0].id}` : 'docs/active/<SPEC>';
-    deny(`[guard-write] BLOQUEADO (R.12): '${base}' parece temporário/artefato fora de área permitida. Caminho correto: ${hint}/tmp/ (descartável) ou ${hint}/evidence/ (persistente); sem SPEC ativa: .scratch/.`);
-  }
-  if (rel.startsWith('docs/active/')) {
-    const branch = currentBranch(root);
-    if (isProtectedBranch(branch, root)) {
-      deny(`[guard-write] BLOQUEADO (R.2): escrita em ${rel} na branch protegida '${branch}'. Caminho correto: crie uma branch (git checkout -b feature/<slug>) e escreva lá; rascunho sem branch vai em docs/future/.`);
+/** Apaga as cópias. Antes, os atalhos, um a um, para nunca seguir para dentro das dependências de verdade. */
+function removeCopies(base) {
+  const unlink = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) fs.rmdirSync(path.join(dir, entry.name));
+      else if (entry.isDirectory()) unlink(path.join(dir, entry.name));
     }
-  }
-  // gates novos SÓ com template_revision ≥ 4.1.0 (repos v4.0 não quebram)
-  const gated = revGte(manifest(root).template_revision, '4.1.0');
-  const editTexts = () => {
-    if (tool === 'Write') return { newText: ti.content || '', oldText: readSafe(path.resolve(fp)) };
-    if (tool === 'MultiEdit' && Array.isArray(ti.edits)) return { newText: ti.edits.map((e) => e.new_string || '').join('\n'), oldText: ti.edits.map((e) => e.old_string || '').join('\n') };
-    return { newText: ti.new_string || '', oldText: ti.old_string || '' };
   };
-  // (3-pre) secret-scan ANTES do write em docs/ (R.15) — o Post (stamp-check) pega o que já está em disco;
-  // aqui o segredo é barrado antes de EXISTIR em disco (sessão que morre pós-write não deixa credencial pra trás).
-  if (gated && rel.startsWith('docs/')) {
-    const { newText, oldText } = editTexts();
-    for (const h of scanSecrets(String(newText))) {
-      if (String(oldText).includes(h.lineText)) continue; // linha já estava no arquivo: remediação/edição do entorno não é re-negada
-      deny(`[guard-write] BLOQUEADO (R.15 — pré-write): SEGREDO (${h.tipo}) no conteúdo destinado a ${rel}. Docs NUNCA guardam segredos — escreva <REDACTED:${h.tipo}> no lugar; se a credencial já vazou em outra via, ROTACIONE.`);
+  let stuck = false;
+  for (const folder of fs.readdirSync(base).map((name) => path.join(base, name))) {
+    try {
+      retry(() => {
+        unlink(folder);
+        fs.rmSync(folder, { recursive: true, force: true });
+      }, 4);
+    } catch {
+      // Alguém ainda segura a pasta (antivírus, processo de um teste). O resultado do desafio vale igual; removeLeftovers volta aqui.
+      stuck = true;
     }
   }
-  // (3a) entrada NOVA de LOG via Write/Edit → só via specctl log (Escriba Único); SNAPSHOT/prosa livres
-  if (gated && base === 'journal.md') {
-    const { newText, oldText } = editTexts();
-    const heads = newLogHeadings(newText, oldText);
-    if (heads.length) {
-      deny(`[guard-write] BLOQUEADO (v4.1 — Escriba Único): entrada nova no ## LOG só via specctl log (a ferramenta carimba NOW+commit+diffstat). Trecho: '${truncate(heads[0], 60)}'.\n` +
-        `Caminho correto:\n` +
-        `  node scripts/specctl.mjs log <id> <tipo> "título"\n` +
-        `  corpo multilinha: acrescente --stdin (heredoc/here-string) ou --body-file <arquivo>\n` +
-        `SNAPSHOT e prosa do journal continuam editáveis direto (Edit normal).`);
+  if (!stuck) fs.rmdirSync(base);
+}
+const COPY_PREFIX = 'sdd-desafio-';
+/** Cópia que ficou para trás: desafio interrompido no meio, ou pasta que estava presa. */
+function removeLeftovers() {
+  for (const name of fs.readdirSync(os.tmpdir()).filter((entry) => entry.startsWith(COPY_PREFIX))) {
+    const folder = path.join(os.tmpdir(), name);
+    try {
+      if (Date.now() - fs.statSync(folder).mtimeMs > 30 * 60_000) removeCopies(folder);
+    } catch {
+      // de outro usuário: não é nossa
     }
   }
-  // (3b) "verify: exit 0" manual em linha de critério sob docs/active/ (anti-spoofing) → só specctl verify
-  if (gated && base === 'main.md' && rel.startsWith('docs/active/')) {
-    const { newText, oldText } = editTexts();
-    const nt = String(newText), ot = String(oldText);
-    const spoofRe = /^\s*-\s*\[[ xX]\][^\n]*verify:\s*exit 0/gm;
-    for (const m of nt.matchAll(spoofRe)) {
-      let end = nt.indexOf('\n', m.index); if (end < 0) end = nt.length;
-      const line = nt.slice(m.index, end);
-      if (ot.includes(line)) continue; // já existia: não é escrita nova de evidência
-      const sid = (rel.match(/docs\/active\/(SPEC-[^/]+)/) || [])[1] || '<id>';
-      deny(`[guard-write] BLOQUEADO (v4.1 anti-spoofing): só specctl verify grava evidência "verify: exit 0" em critério — a ferramenta roda o comando e carimba na hora. Trecho: '${truncate(line, 60)}'.\n` +
-        `Caminho correto: node scripts/specctl.mjs verify ${sid}  (critério manual, sem comando: node scripts/specctl.mjs check ${sid} <n> --evidence "...").`);
+}
+
+function runQuiet(command, cwd, limit) {
+  return new Promise((resolve) => {
+    const child = spawn(forShell(command), { cwd, shell: true, windowsHide: true, detached: process.platform !== 'win32', stdio: 'ignore', env: { ...process.env, NO_COLOR: '1', UV_NO_SYNC: '1', NODE_TEST_CONTEXT: undefined } });
+    const timer = setTimeout(() => killTree(child), limit);
+    const finish = (ok) => {
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    child.on('error', () => finish(false));
+    child.on('close', (status) => finish(status === 0));
+  });
+}
+
+/** Escolhe as quebras: uma por linha antes de repetir linha, para cobrir a mudança inteira. */
+function planBreaks(spec, changed, known) {
+  const perLine = [];
+  const skipped = [];
+  for (const [file, { added }] of diffLines(spec, changed.filter((name) => SOURCE.test(name) && !isTest(name) && exists(name)))) {
+    const text = read(file);
+    if (DANGEROUS.test(text)) {
+      skipped.push(file);
+      continue;
+    }
+    const lines = text.split('\n');
+    const masked = maskLiterals(text, HASH_COMMENTS.test(file)).split('\n');
+    const start = testsStart(file);
+    for (const { line } of added.filter((item) => item.line < start)) {
+      const options = breaksFor(lines[line - 1] ?? '', masked[line - 1] ?? '', file).map((item) => ({ ...item, file, line, before: lines[line - 1], id: sha(`${file}|${lines[line - 1]}|${item.text}`) }));
+      const fresh = options.filter((item) => !known.has(item.id));
+      if (fresh.length) perLine.push(fresh);
     }
   }
-  if (base === 'journal.md' && tool !== 'Write') {
-    const olds = tool === 'MultiEdit' && Array.isArray(ti.edits) ? ti.edits.map((e) => e.old_string || '') : [ti.old_string || ''];
-    const txt = readSafe(path.resolve(fp));
-    if (txt) {
-      const logIdx = txt.indexOf('## LOG');
-      if (logIdx >= 0) {
-        // checagem POR POSIÇÃO: nega qualquer old_string que comece dentro da região do LOG
-        // anterior à última entrada (cobre fragmentos de heading e corpos de entradas antigas).
-        // A última entrada e o SNAPSHOT permanecem editáveis.
-        const headRe = /^## \d{4}-\d{2}-\d{2} \d{2}:\d{2} — .*$/gm;
-        let lastIdx = -1;
-        let m;
-        while ((m = headRe.exec(txt)) !== null) { if (m.index > logIdx) lastIdx = m.index; }
-        if (lastIdx >= 0) {
-          for (const oldS of olds) {
-            if (!oldS) continue;
-            const posOld = txt.indexOf(oldS);
-            if (posOld < 0) continue; // old_string inexistente no arquivo: não nega — o Edit falha sozinho
-            if (posOld > logIdx && posOld < lastIdx) {
-              deny(`[guard-write] BLOQUEADO (TIER-0): o LOG do journal é append-only — proibido editar entradas antigas (trecho '${truncate(oldS, 60)}' está antes da última entrada do LOG). Caminho correto: adicione uma NOVA entrada '## ${now()} — [tipo] ...' ao FINAL do arquivo (o SNAPSHOT e a última entrada podem ser editados).`);
-            }
-          }
+  const ordered = [];
+  for (let round = 0; perLine.some((options) => options[round]); round++) ordered.push(...perLine.map((options) => options[round]).filter(Boolean));
+  return { breaks: ordered, skipped };
+}
+
+const CHALLENGE = { segundos: 40, quebras: 80 };
+
+/**
+ * Roda os testes afetados contra versões levemente quebradas do que mudou, em cópias do projeto.
+ * Teste que continua verde com a regra quebrada não prova a regra: as quebras que ninguém percebeu voltam para quem escreveu.
+ */
+async function challenge(spec, changed, tests) {
+  const config = manifest();
+  const { arquivo, rapida, suite } = config.comandos;
+  const command = (tests.length && partialCommand(arquivo, tests)) || rapida || suite;
+  const budget = (config.desafio?.segundos ?? CHALLENGE.segundos) * 1000;
+  if (!budget || !command) return null;
+  const saved = spec.state('desafio', { percebidas: [], vistas: [], passaram: [] });
+  const tree = codeTree();
+  if (saved.arvore === tree || saved.desistiu) return { ...saved, novas: 0 };
+  const { breaks, skipped } = planBreaks(spec, changed, new Set(saved.percebidas));
+  const settle = (values) => {
+    const result = { ...saved, arvore: tree, fora: skipped, motivo: undefined, novas: 0, ...values };
+    spec.save('desafio', { ...result, vistas: unique([...saved.vistas, ...result.passaram.map((item) => item.id)]) });
+    return { ...result, vistas: saved.vistas };
+  };
+  if (!breaks.length) return settle({ passaram: [] });
+  if (/\b(?:poetry|pipenv) run\b/.test(command)) return settle({ motivo: 'o ambiente Python deste projeto é preso à pasta dele' });
+  const slow = (ms) => `uma rodada dos testes leva ${seconds(ms)}, demais para repetir`;
+  const lastRun = spec.state('ritmo', 0);
+  if (lastRun > budget) return settle({ motivo: slow(lastRun) });
+
+  const started = Date.now();
+  const files = unique([...gitList(['ls-files']), ...untracked()]).filter((file) => exists(file) && fs.statSync(at(file)).isFile());
+  const ignored = gitList(['ls-files', '--others', '--ignored', '--exclude-standard', '--directory']);
+  removeLeftovers();
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), COPY_PREFIX));
+  try {
+    const copies = [];
+    const addCopy = () => {
+      const folder = path.join(base, String(copies.length));
+      makeCopy(folder, files, ignored);
+      copies.push(folder);
+    };
+    addCopy();
+    const warm = Date.now();
+    // O que impede a cópia de passar (compilar do zero, arquivo que só existe aqui) continua valendo na próxima vez.
+    if (!(await runQuiet(command, copies[0], 60_000))) return settle({ motivo: 'os testes não passam numa cópia do projeto em 1 min', desistiu: true });
+    const pace = Date.now() - warm;
+    const cost = Math.max(1, warm - started);
+    const most = files.length > 5000 ? 2 : Math.min(8, Math.max(2, Math.floor(os.cpus().length / 3)));
+    if (pace * 3 > budget) return settle({ motivo: slow(pace) });
+    while (copies.length < Math.min(most, breaks.length) && cost * copies.length < budget / 4) addCopy();
+
+    /** Verdadeiro se os testes continuam verdes com o arquivo assim. */
+    const survives = async (folder, file, change) => {
+      const target = path.join(folder, file);
+      const original = fs.readFileSync(target, 'utf8');
+      const eol = original.includes('\r\n') ? '\r\n' : '\n';
+      fs.writeFileSync(target, change(original.split(eol)).join(eol));
+      const green = await runQuiet(command, folder, Math.max(8000, pace * 5));
+      fs.writeFileSync(target, original);
+      return green;
+    };
+    const inParallel = async (queue, limit, work) => {
+      await Promise.all(copies.map(async (folder) => {
+        while (queue.length && Date.now() - started < limit) await work(folder, queue.shift());
+      }));
+    };
+    const noticed = [];
+    const missed = [];
+    await inParallel(breaks.slice(0, config.desafio?.quebras ?? CHALLENGE.quebras), budget, async (folder, item) => {
+      const green = await survives(folder, item.file, (lines) => lines.map((line, index) => (index === item.line - 1 ? item.text : line)));
+      (green ? missed : noticed).push(item);
+    });
+    // Arquivo em que nada foi percebido: ilegível, algum teste reclama? Se não, nenhum teste o carrega, e é isso que se diz.
+    const blind = new Set();
+    const silent = unique(missed.map((item) => item.file)).filter((file) => !noticed.some((item) => item.file === file));
+    await inParallel(silent, budget * 1.25, async (folder, file) => {
+      if (await survives(folder, file, (lines) => ['}{ (( SDD', ...lines])) blind.add(file);
+    });
+    const shown = [
+      ...[...blind].sort().map((file) => ({ id: sha(`sem teste|${file}`), onde: file, o_que: 'nenhum teste carrega este arquivo' })),
+      ...missed.filter((item) => !blind.has(item.file)).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line).map(({ id, file, line, what, before }) => ({ id, onde: `${file}:${line}`, o_que: `${what} em \`${oneLine(before, 110)}\`` })),
+    ];
+    return settle({ percebidas: [...saved.percebidas, ...noticed.map((item) => item.id)], passaram: shown, novas: noticed.length + missed.length, ms: Date.now() - started });
+  } finally {
+    removeCopies(base);
+  }
+}
+
+/** Falta tão pouco que já vale desafiar os testes: quem escreve recebe tudo numa viagem só. */
+function almostProven(status) {
+  const rules = status.filter((item) => item.action !== 'entrega');
+  const missing = rules.filter((item) => !item.ok).length;
+  return missing === 0 || (rules.length >= 4 && missing <= Math.max(1, Math.floor(rules.length / 10)));
+}
+
+/** Quebras que passaram e ainda não foram mostradas a quem escreve. */
+const freshMisses = (result) => (result?.passaram ?? []).filter((item) => !result.vistas.includes(item.id));
+
+function challengeLines(result) {
+  if (!result) return [];
+  const out = result.fora?.length ? [`fora do desafio, porque apagam dados ou rodam processos: ${result.fora.join(', ')}`] : [];
+  if (result.motivo) return [`desafio: não se aplica aqui (${result.motivo})`, ...out];
+  if (!result.novas) return [];
+  const fresh = freshMisses(result);
+  const again = result.passaram.length - fresh.length;
+  const tail = again ? `${fresh.length ? '; ' : ''}${plural(again, 'já mostrada continua passando', 'já mostradas continuam passando')}` : '';
+  const head = `desafio: quebrei o código de ${plural(result.novas, 'jeito', 'jeitos')} em ${seconds(result.ms)}; `;
+  if (!result.passaram.length) return [`${head}os testes perceberam todas`, ...out];
+  if (!fresh.length) return [`${head}${tail}`, ...out];
+  return [
+    `${head}sem nenhum teste perceber${tail ? `, ${plural(fresh.length, 'nova', 'novas')}${tail}` : ''}:`,
+    ...fresh.slice(0, 12).map((item) => `  ${item.onde}: ${item.o_que}`),
+    ...(fresh.length > 12 ? [`  … mais ${fresh.length - 12}`] : []),
+    '  Onde a quebra muda o que alguém vê, falta teste: escreva todos de uma vez. Onde não muda nada, siga.',
+    ...out,
+  ];
+}
+
+// ───────────────────────────────────────────── do contrato para a memória das áreas
+
+const STOPWORDS = new Set('a o os as um uma uns umas de do da dos das e em no na nos nas para por pelo pela com que se ao aos sao ser foi ja the of and to in is on for with be'.split(' '));
+const CLOCK_OR_DATE = /\b\d{1,2}:\d{2}(?::\d{2})?\b|\b\d{4}-\d{2}-\d{2}\b/g; // não dizem nada num nome; "30 dias" diz
+export function slugify(text, words = 5) {
+  const split = (value) => value.replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+  const all = split(plain(text));
+  const strong = split(plain(text).replace(CLOCK_OR_DATE, ' ')).filter((word) => !STOPWORDS.has(word));
+  return (strong.length ? strong : all).slice(0, words).join('-').slice(0, 48).replace(/-+$/, '') || 'item';
+}
+
+/** Edição de uma área em memória, linha a linha, sem tocar no que não mudou. */
+export function editArea(text) {
+  const sections = splitSections(text);
+  const sectionOf = (kind) => {
+    let section = sections.find(({ title }) => title && SECTIONS[kind].match.test(title));
+    if (!section) sections.push((section = { title: SECTIONS[kind].title, lines: [] }));
+    return section;
+  };
+  const span = (lines, slug) => {
+    const start = lines.findIndex((line) => line.startsWith(`- **${slug}**`));
+    if (start === -1) return null;
+    let end = start + 1;
+    while (end < lines.length && /^\s+\S/.test(lines[end])) end++;
+    return [start, end - start];
+  };
+  const trimEnd = (lines) => {
+    while (lines.length && !lines.at(-1).trim()) lines.pop();
+    return lines;
+  };
+  return {
+    has: (kind, slug) => Boolean(span(sectionOf(kind).lines, slug)),
+    set(kind, slug, line) {
+      const { lines } = sectionOf(kind);
+      const place = span(lines, slug);
+      if (place) lines.splice(place[0], place[1], line);
+      else trimEnd(lines).push(line);
+      return Boolean(place);
+    },
+    drop(kind, slug) {
+      const { lines } = sectionOf(kind);
+      const place = span(lines, slug);
+      if (place) lines.splice(...place);
+      return Boolean(place);
+    },
+    header(names, label, value) {
+      const { lines } = sections[0];
+      const start = lines.findIndex((line) => names.some((name) => line.startsWith(`**${name}:**`)));
+      const field = `**${label}:** ${value}`;
+      if (start === -1) return trimEnd(lines).push(field);
+      let end = start + 1;
+      while (end < lines.length && /^\s+- /.test(lines[end])) end++;
+      return lines.splice(start, end - start, field);
+    },
+    text: () => joinSections(sections),
+  };
+}
+
+export function parseMemoryLine(line) {
+  const forget = new RegExp(`^- ((?:${SLUG}/)*${SLUG}) esquecer (${SLUG}): +(.+)$`).exec(line);
+  if (forget) return { area: forget[1], kind: 'esquecer', slug: forget[2], text: forget[3] };
+  const match = MEMORY_LINE.exec(line);
+  return match ? { area: match[1], kind: match[2].replace('decisao', 'decisão'), slug: match[3] ?? null, text: match[4].trim() } : null;
+}
+
+/** Regra como ela fica na memória: sem a marca de suposição, que só interessa ao usuário no fechamento. */
+const ASSUMED = /\s*\(suposto\)\s*$/i;
+const settled = (text) => text.replace(ASSUMED, '');
+/** Na memória da área, a regra vai sem os números do pedido: (RF-1), (AC-3, D-2). A SPEC arquivada os guarda. */
+const asRule = (text) => settled(text).replace(/\s*\((?:(?:RN?F|AC|US|EO|D)-?[\w-]*\d[\w-]*(?:, | e )?)+\)/g, '');
+/** Linha "vale" que decide algo que a regra não dizia. */
+const decidesHere = (item) => item.action === 'vale' && ASSUMED.test(item.text);
+
+/** Aplica contrato e memória às áreas, só em memória. Devolve os textos novos e os problemas; nada é gravado aqui. */
+function planMemory(spec, areas, changed) {
+  const problems = [];
+  const notes = [];
+  const editors = new Map();
+  const created = new Set();
+  const summaries = new Set();
+  const seal = spec.state('lacre', { antes: {} });
+  const origin = shortId(spec.id);
+  const editor = (name) => {
+    if (!editors.has(name)) {
+      if (!areas.has(name)) created.add(name);
+      editors.set(name, editArea(areas.has(name) ? read(areaFile(name)) : newAreaText(name, { summary: spec.title, keywords: [name] })));
+    }
+    return editors.get(name);
+  };
+  const counts = new Map();
+  const count = (area, label) => counts.set(area, [...(counts.get(area) ?? []), label]);
+
+  for (const item of spec.contract) {
+    if (!['nova', 'muda', 'remove'].includes(item.action)) continue;
+    const [area, slug] = splitKey(item.key);
+    const current = findRule(areas, item.key)?.text ?? null;
+    if (item.action !== 'nova' && seal.antes?.[item.key] && current !== seal.antes[item.key]) {
+      problems.push(`${item.key} mudou depois que você escreveu o contrato.\n    era:    ${seal.antes[item.key]}\n    agora:  ${current}\n    Ajuste o contrato ao texto de agora e confirme: ${TOOL} contrato --motivo "<por quê>"`);
+      continue;
+    }
+    if (item.action === 'remove') editor(area).drop('rules', slug);
+    else editor(area).set('rules', slug, ruleLine(slug, asRule(item.text), origin));
+    count(area, { nova: '+', muda: '~', remove: '-' }[item.action] + slug);
+  }
+
+  const files = new Map([...areas.values()].map((area) => [area.name, area.files]));
+  const keywords = new Map([...areas.values()].map((area) => [area.name, area.keywords]));
+  for (const line of spec.memory) {
+    const memory = parseMemoryLine(line);
+    if (!memory) {
+      problems.push(`linha de memória fora do formato: "${oneLine(line, 80)}". Use: - area decisão|armadilha|rejeitado|resumo|arquivos|palavras: texto`);
+      continue;
+    }
+    const { kind, text } = memory;
+    const area = ownerOf(memory.area, areas);
+    const target = editor(area);
+    let label = kind;
+    if (kind === 'esquecer') {
+      const dropped = ['decisions', 'traps', 'rejected'].some((section) => target.drop(section, memory.slug));
+      if (!dropped) problems.push(`não achei "${memory.slug}" em ${area} para esquecer (regra se retira pelo contrato, com "remove")`);
+    } else if (MEMORY_SECTION[kind]) {
+      const slug = memory.slug ?? slugify(text);
+      target.set(MEMORY_SECTION[kind], slug, ruleLine(slug, text, origin));
+      label = `${kind} ${slug}`;
+    } else if (kind === 'resumo') {
+      target.header(['Resumo'], 'Resumo', text);
+      summaries.add(area);
+    } else if (kind === 'arquivos') files.set(area, unique([...(files.get(area) ?? []), ...splitList(text)]));
+    else keywords.set(area, unique([...(keywords.get(area) ?? [area]), ...splitList(text)]));
+    count(area, label);
+  }
+  // "vale" não mexe na regra, mas o que se decidiu ali sem o usuário não pode ficar só na SPEC arquivada.
+  const told = spec.memory.map(parseMemoryLine).filter(Boolean);
+  for (const item of spec.contract.filter(decidesHere)) {
+    const [area, slug] = splitKey(item.key);
+    const text = settled(item.text);
+    if (told.some((memory) => memory.kind === 'decisão' && sameIdea(memory.text, text) >= 0.6)) continue;
+    const name = `${slug.split('-').slice(0, 3).join('-')}-em-${slugify(spec.title, 3)}`;
+    editor(area).set('decisions', name, ruleLine(name, text, origin));
+    count(area, `decisão ${name}`);
+  }
+  for (const area of created) if (!summaries.has(area)) problems.push(`área nova "${area}": diga o que ela é, em ## Memória: - ${area} resumo: <uma frase>`);
+
+  // O mapa arquivo → área se mantém sozinho: é ele que escolhe os testes afetados.
+  const claimed = [...files.values()].flat();
+  const owned = matcher(claimed);
+  const atBase = new Set(changed.length ? gitList(['ls-tree', '-r', '--name-only', baseCommit(spec)]) : []);
+  const orphans = changed.filter((file) => !atBase.has(file) && exists(file) && !owned(file) && !isTest(file) && /\.(?!md$|json$|ya?ml$|lock$|txt$|svg$|png$|jpe?g$)\w+$/i.test(file) && !/(?:^|\/)\.|\.config\./.test(file));
+  const main = spec.areas.find((name) => areas.has(name) || created.has(name)) ?? [...editors.keys()][0];
+  if (orphans.length && main) {
+    files.set(main, unique([...(files.get(main) ?? []), ...orphans]));
+    notes.push(`${orphans.join(', ')}: entrou no mapa de arquivos de ${main}`);
+  }
+  for (const [area, list] of files) {
+    const kept = list.filter((file) => /[*?{]/.test(file) || exists(file));
+    if (kept.join() !== (areas.get(area)?.files ?? []).join()) editor(area).header(['Arquivos principais', 'Arquivos'], 'Arquivos principais', kept.join(', '));
+  }
+  for (const [area, list] of keywords) {
+    if (list.join() !== (areas.get(area)?.keywords ?? []).join()) editor(area).header(['Keywords', 'Palavras'], 'Keywords', list.join(', '));
+  }
+
+  const texts = new Map([...editors].map(([name, target]) => [name, target.text()]));
+  const after = new Map(areas);
+  for (const [name, text] of texts) {
+    const parsed = parseArea(name, text);
+    const known = new Set(areas.get(name)?.problems ?? []);
+    problems.push(...parsed.problems.filter((problem) => !known.has(problem)).map((problem) => `${areaFile(name)}: ${problem}`));
+    after.set(name, parsed);
+  }
+  const sorted = inFolderOrder(after);
+  return { problems, notes, texts, after: sorted, index: buildIndex(sorted), counts };
+}
+
+/** A base pode ter mudado a mesma regra enquanto esta SPEC andava. Compara com a ponta dela antes de fechar. */
+function baseConflicts(spec) {
+  if (!spec.base || !git(['rev-parse', '--verify', '--quiet', `${spec.base}^{commit}`], { soft: true }).ok) return [];
+  if (isAncestor(spec.base, 'HEAD')) return [];
+  const problems = [];
+  const seal = spec.state('lacre', { antes: {} });
+  const cache = new Map();
+  for (const { action, key } of spec.contract) {
+    if (!['nova', 'muda', 'remove'].includes(action)) continue;
+    const [name, slug] = splitKey(key);
+    if (!cache.has(name)) cache.set(name, parseArea(name, git(['show', `${spec.base}:./${areaFile(name)}`], { soft: true }).out.replace(/\r\n/g, '\n')));
+    const theirs = cache.get(name).rules.get(slug)?.text ?? null;
+    const before = action === 'nova' ? null : seal.antes?.[key] ?? null;
+    if (theirs !== before) problems.push(`${key} também mudou em ${spec.base}${theirs ? `: "${oneLine(theirs, 90)}"` : ' (foi retirada)'}. Traga a base (git merge ${spec.base}) e concilie`);
+  }
+  return problems;
+}
+
+// ───────────────────────────────────────────── entrada de texto e pedidos do usuário
+
+/** Lê o heredoc, se houver. Sem "-" espera só um instante, para nunca travar com a entrada aberta. */
+function readInput(explicit) {
+  return new Promise((resolve) => {
+    if (!explicit && process.stdin.isTTY) return resolve('');
+    const chunks = [];
+    const done = () => {
+      process.stdin.destroy();
+      resolve(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim());
+    };
+    const timer = explicit ? null : setTimeout(done, 250);
+    process.stdin.on('data', (chunk) => {
+      if (timer) clearTimeout(timer);
+      chunks.push(chunk);
+    });
+    process.stdin.on('end', done);
+    process.stdin.on('error', done);
+    return undefined;
+  });
+}
+
+/** O que os hooks guardam fora do versionamento, uma fala por linha. Linha cortada no meio não derruba as outras. */
+function heard(name) {
+  const file = privateFile(name);
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).flatMap((line) => {
+    try {
+      return [JSON.parse(line)];
+    } catch {
+      return [];
+    }
+  });
+}
+/** Acrescenta no fim, porque hooks de vários subagentes gravam ao mesmo tempo. O arquivo é aparado de vez em quando. */
+function keepHeard(name, items) {
+  if (!items.length) return;
+  const file = privateFile(name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lines = items.map((item) => JSON.stringify({ em: now(), ms: Date.now(), ramo: currentBranch(), ...item }));
+  const old = heard(name);
+  if (old.length > 200) fs.writeFileSync(file, `${[...old.slice(-60).map((item) => JSON.stringify(item)), ...lines].join('\n')}\n`);
+  else fs.appendFileSync(file, `${lines.join('\n')}\n`);
+}
+/** O que o usuário digitou ou respondeu: é o que vale como citação. */
+const userPrompts = () => heard('pedidos.jsonl');
+const squash = (text) => plain(text).replace(/[^a-z0-9]+/g, ' ').trim();
+
+/** Uma citação do usuário só vale se ele a escreveu. Sem o hook ativo não dá para conferir, e isso fica registrado. */
+function checkQuote(quote) {
+  if (!quote || quote === true || squash(quote).length < 2) fail('falta a frase do usuário: --cita "<o que ele escreveu>"');
+  const prompts = userPrompts();
+  if (prompts.length === 0) return { citacao: quote, conferida: false };
+  if (!prompts.some(({ texto }) => squash(texto).includes(squash(quote)))) fail(`não achei essa frase no que o usuário escreveu: "${quote}"\nPergunte a ele e use a resposta, palavra por palavra.`);
+  return { citacao: quote, conferida: true };
+}
+
+// ───────────────────────────────────────────── journal: o que aconteceu e por quê
+
+const JOURNAL_HEAD = ['# Journal', '', 'O que aconteceu nesta SPEC e por quê, na ordem. Só cresce. O que vale hoje está no main.md e nas áreas.', '', ''].join('\n');
+const ENTRY = /^- (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) · \*\*(.+?)\*\* — /;
+const NOTE_KINDS = ['decisão', 'tentativa', 'descoberta', 'dúvida', 'nota'];
+/** Texto que o próprio Claude Code ou outro agente põe no lugar da mensagem do usuário: relatório de subagente, tarefa que acabou, outra sessão. */
+const AUTOMATIC = /^\s*(?:<(?:task-notification|agent-message|cross-session-message|teammate-message|system-reminder|local-command)|\[SYSTEM NOTIFICATION|Another Claude session sent|This session is being continued)/i;
+/** Destes, os que só servem à própria ferramenta, e o aviso de que algo terminou bem: não contam história. */
+const INTERNAL = /^\s*(?:<(?:system-reminder|local-command)|This session is being continued)/i;
+const FINISHED = /^.*\b(?:Background command|Agent) ".*" (?:completed|finished)\b.*$/gm;
+/** Mensagem que só manda seguir ou pergunta como vai: não conta história. */
+const GO_AHEAD = /^(?:(?:ok|okay|sim|pode|seguir|segue|siga|continuar|continua|continue|vai|vamos|isso|certo|beleza|blz|obrigad[oa]|valeu|manda|ver|ta|bom|boa|perfeito|otimo|show|yes|go|ahead|please|por|favor|entao|agora|qual|o|e|de|novo|status|retom[ae]r?|terminou|ja)\b[\s,.!?]*)+$/;
+/** Palavras de quem decide, explica ou descobre. O resto de uma resposta é andamento, e não conta a história. */
+const TELLING = /\b(?:decid|escolh|optei|optamos|prefer|em vez d|no lugar d|porque|por isso|ja que|causa|motivo|razao|descobr|percebi|na verdade|falh|quebr|defeito|bug\b|erro\b|problema|corrig|consert|mudei|mudou|troquei|troca|mantive|mantid|descart|rejeit|recus|adiei|adiad|risco|limit|bloque|pendente|pendencia|falta\b|faltou|nao (?:funcion|passa|deu|cabe|da para)|because|instead|decid|chose|root cause|turned out|fail|broke|fixed|reject|trade-?off)/;
+
+/** As frases que explicam alguma coisa, sem código, tabela nem título. */
+export function telling(text, { sentences = 5, size = 700 } = {}) {
+  const kept = [];
+  let used = 0;
+  for (const line of text.replace(/^\s*(```|~~~)[\s\S]*?^\s*\1.*$/gm, '').replace(/<(?!oculto:)\/?[a-z][^>\n]*>/gi, '').split('\n')) {
+    if (/^\s*(?:#|\||>|- \[[ x]\])/i.test(line)) continue;
+    for (const raw of line.replace(/^\s*(?:[-*]|\d+[.)])\s+/, '').replace(/\*\*/g, '').split(/(?<=[.!?])\s+(?=[\p{Lu}`"])/u)) {
+      const sentence = raw.trim();
+      if (sentence.length < 25 || !TELLING.test(plain(sentence)) || kept.length >= sentences) continue;
+      const short = oneLine(sentence, 300);
+      if (used + short.length > size) continue;
+      used += short.length;
+      kept.push(short);
+    }
+  }
+  return kept.join(' ');
+}
+
+/**
+ * O que o modelo disse, o que os subagentes entregaram e o que o próprio Claude Code avisou, na transcrição da sessão. O raciocínio
+ * interno fica de fora. Serve à do Claude Code e à do Codex; linha que não reconhece, ignora.
+ */
+export function spokenIn(lines, clean = (text) => text) {
+  const said = [];
+  const textOf = (content) => (typeof content === 'string' ? content : [content].flat().filter((part) => /^(?:text|output_text|input_text)$/.test(part?.type)).map(({ text }) => text).join('\n'));
+  const gist = (content) => telling(clean(textOf(content ?? '')));
+  for (const line of lines) {
+    if (!/"(?:text|output_text|input_text|content|prompt)"/.test(line)) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (entry.isSidechain) continue;
+    const ms = Date.parse(entry.timestamp);
+    const add = (quem, texto) => texto && said.push({ ms, quem, texto, ramo: entry.gitBranch ?? null });
+    const fromUser = (text, human) => {
+      if (AUTOMATIC.test(text)) add('aviso automático', INTERNAL.test(text) ? '' : telling(clean(text.replace(FINISHED, ''))));
+      else if (human && !text.startsWith('<')) add('usuário', text.trim());
+    };
+    if (entry.type === 'assistant') add('modelo', gist(entry.message?.content));
+    else if (entry.type === 'user') {
+      const { status, agentId, agentType = '', content } = entry.toolUseResult ?? {};
+      if (agentId && status === 'completed') add(`subagente ${agentType}`.trim(), gist(content));
+      fromUser(textOf(entry.message?.content ?? ''), entry.origin?.kind === 'human');
+    } else if (entry.attachment?.type === 'queued_command') fromUser(textOf(entry.attachment.prompt ?? ''), entry.attachment.origin?.kind === 'human');
+    else if (entry.type === 'response_item' && entry.payload?.role === 'assistant') add('modelo', gist(entry.payload.content));
+    else if (entry.type === 'response_item' && entry.payload?.type === 'agent_message') add(`subagente ${entry.payload.author ?? ''}`.trim(), gist(entry.payload.content));
+  }
+  return said;
+}
+
+/** As linhas inteiras que entraram no arquivo depois do ponto dado. Uma sessão longa passa de 100 MB: o que já foi lido não se lê de novo. */
+function linesSince(file, from) {
+  const size = fs.statSync(file).size;
+  const start = Math.max(from > size ? 0 : from, size - 64 * 1024 * 1024);
+  const buffer = Buffer.alloc(size - start);
+  const handle = fs.openSync(file, 'r');
+  try {
+    fs.readSync(handle, buffer, 0, buffer.length, start);
+  } finally {
+    fs.closeSync(handle);
+  }
+  const end = buffer.lastIndexOf(10) + 1;
+  return { lines: buffer.toString('utf8', 0, end).split('\n'), end: start + end };
+}
+
+/** A transcrição desta sessão, pelo que o hook guardou quando o usuário escreveu. */
+function transcript() {
+  const session = process.env.CLAUDE_CODE_SESSION_ID ?? process.env.CODEX_THREAD_ID;
+  const known = heard('pedidos.jsonl').filter(({ transcricao }) => transcricao);
+  const file = (known.filter(({ sessao }) => sessao === session).at(-1) ?? known.at(-1))?.transcricao;
+  return file && fs.existsSync(file) ? file : null;
+}
+
+/** Acrescenta no fim, sem reler nem regravar: subagentes anotam ao mesmo tempo, e nada do que um escreveu pode sumir. */
+function writeJournal(spec, entries) {
+  const lines = entries.map(({ em = now(), kind, text }) => [em, kind, hideSecrets(text).trim().replace(/\s*\n\s*/g, ' ')]).filter(([, , text]) => text).map(([em, kind, text]) => `- ${em} · **${kind}** — ${text}`);
+  if (!lines.length) return 0;
+  const file = at(`${spec.dir}/journal.md`);
+  try {
+    fs.writeFileSync(file, JOURNAL_HEAD, { flag: 'ax' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  const before = fs.readFileSync(file, 'utf8');
+  const end = before.includes('\r\n') ? '\r\n' : '\n';
+  retry(() => fs.appendFileSync(file, `${before.endsWith('\n') ? '' : end}${lines.join(end)}${end}`));
+  return lines.length;
+}
+
+/** Até onde cada SPEC já ouviu. Fica fora do Git: em outra máquina a conversa é outra. */
+const markFile = (id) => privateFile(`journal/${id}.json`);
+function marks() {
+  const dir = privateFile('journal');
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).flatMap((name) => {
+    try {
+      return [{ id: name.slice(0, -5), ...JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** Um processo de cada vez. Quem não consegue a vez segue sem ouvir: o próximo comando ouve o que faltou. */
+function alone(name, action) {
+  const lock = privateFile(name);
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      fs.mkdirSync(lock);
+    } catch (error) {
+      if (!['EEXIST', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+      const age = Date.now() - (fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
+      if (age > 10_000) fs.rmSync(lock, { recursive: true, force: true });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      continue;
+    }
+    try {
+      return action();
+    } finally {
+      fs.rmSync(lock, { recursive: true, force: true });
+    }
+  }
+}
+
+/** Passa para o journal o que foi dito nesta SPEC desde a última vez. A história começa no pedido, antes de a SPEC abrir. */
+function catchUp(spec) {
+  const { em, hora, desde } = spec.state('abertura', {});
+  const opened = Date.parse(hora ?? String(em).replace(' ', 'T')) || 0;
+  const start = Date.parse(desde) || opened;
+  const known = marks();
+  const mark = known.find(({ id }) => id === spec.id) ?? { ate: 0, lido: {} };
+  const elsewhere = Math.max(0, ...known.filter(({ id }) => id !== spec.id).map((other) => other.em));
+  const branch = currentBranch();
+  // O Claude Code diz em que branch cada fala foi dita. No Codex, vale o que veio depois da última SPEC ouvida.
+  const mine = ({ ms: at, ramo }) => at > start && (ramo ? ramo === branch || (at <= opened && ramo === spec.base) : at > elsewhere);
+  const file = transcript();
+  const typed = heard('pedidos.jsonl');
+  // Na primeira vez, a leitura começa no pedido: o que vem antes numa sessão longa são dezenas de MB de outro assunto.
+  const first = typed.filter(({ transcricao, ms: at }) => transcricao === file && at <= start).at(-1);
+  const fresh = file ? linesSince(file, mark.lido[file] ?? first?.lido ?? 0) : null;
+  const squashed = typed.map(({ ms: at, texto }) => ({ at, text: squash(texto) }));
+  // O que o usuário escreve chega pelo hook; pela transcrição, só o que o hook não viu.
+  const spoken = (fresh ? spokenIn(fresh.lines, hideSecrets) : []).filter(({ quem, ms: at, texto }) => quem !== 'usuário' || !squashed.some((item) => item.text === squash(texto) && Math.abs(item.at - at) < 600_000));
+  const quoted = (text) => `"${oneLine(hideSecrets(text), 700)}"`;
+  const said = [...typed.filter(({ ms: at }) => at > mark.ate).map((item) => ({ ...item, quem: item.pergunta ? 'resposta do usuário' : 'usuário' })), ...spoken]
+    .filter((item) => mine(item) && (item.quem !== 'usuário' || !GO_AHEAD.test(plain(item.texto).trim())))
+    .sort((a, b) => a.ms - b.ms);
+  writeJournal(spec, said.map(({ ms: at, quem, texto, pergunta }) => ({ em: now(new Date(at)), kind: quem, text: quem.includes('usuário') ? `${quoted(texto)}${pergunta ? ` (à pergunta: ${quoted(pergunta)})` : ''}` : texto })));
+  fs.mkdirSync(path.dirname(markFile(spec.id)), { recursive: true });
+  fs.writeFileSync(markFile(spec.id), JSON.stringify({ em: Date.now(), ate: Math.max(mark.ate, ...typed.map(({ ms: at }) => at ?? 0)), lido: { ...mark.lido, ...(fresh ? { [file]: fresh.end } : {}) } }));
+}
+
+const journalEntries = (dir) => read(`${dir}/journal.md`).split('\n').map((text, index) => ({ text, line: index + 1 })).filter(({ text }) => ENTRY.test(text));
+
+// ───────────────────────────────────────────── leitura em camadas
+
+const lineCount = (file) => (exists(file) ? read(file).split('\n').length : 0);
+
+function areaHead(area) {
+  const listed = area.files.slice(0, 25).map((file) => (exists(file) ? `${file} (${lineCount(file)})` : file));
+  return [
+    `## ${area.name}${area.summary ? `: ${area.summary}` : ''}`,
+    `arquivos (linhas): ${listed.join(', ') || '(nenhum registrado)'}${area.files.length > 25 ? ` e mais ${area.files.length - 25}` : ''}`,
+    ...(area.guides.length ? [`material de referência: ${area.guides.map((link) => link.replace(/^\[(.+)\]\(.*\)$/, '$1')).join(', ')}`] : []),
+  ];
+}
+
+/** Texto que ainda não virou regra, decisão ou armadilha, fora o "Estado atual", que tem lugar próprio na leitura. */
+const ownProse = (area) => area.prose.filter(({ section }) => !/^Estado atual/i.test(section));
+const span = ({ line, end }) => (line === end ? `${line}` : `${line}-${end}`);
+/** "Título" (28-61): os trechos seguidos de um mesmo título contam como um lugar só. */
+function outline(passages, limit) {
+  const places = new Map();
+  for (const { title, line, end } of passages) {
+    const known = places.get(title);
+    places.set(title, known ? { line: Math.min(known.line, line), end: Math.max(known.end, end) } : { line, end });
+  }
+  const list = [...places].map(([title, place]) => `"${oneLine(title, 70)}" (${span(place)})`);
+  return `${list.slice(0, limit).join(', ')}${list.length > limit ? ` e mais ${list.length - limit}` : ''}`;
+}
+
+/** Uma área resumida para quem vai mexer nela. Níveis maiores encurtam, e o texto sempre diz o que foi encurtado. */
+function areaCard(area, level = 0) {
+  const cut = (line, from) => (level >= from ? oneLine(line, 110) : line);
+  const lines = areaHead(area);
+  for (const [slug, rule] of area.rules) lines.push(cut(`- ${area.name}/${slug}: ${rule.text}`, 3));
+  if (area.legacy) lines.push('estado atual, ainda sem chave (vai mudar ou citar algo daqui? antes, passe a linha para "Regras vigentes", como "- **chave** — texto"):', ...(level >= 3 ? [oneLine(area.legacy, 600)] : area.legacy.split('\n').filter(Boolean)));
+  const block = (title, items, dropAt) => {
+    if (!items.length) return;
+    if (level >= dropAt) lines.push(`${title}: ${items.length}, em ${areaFile(area.name)}`);
+    else lines.push(`${title}:`, ...items.map((line) => cut(line, 2)));
+  };
+  block('decisões', area.decisions, 4);
+  block('armadilhas', area.traps, 5);
+  block('já rejeitado', area.rejected, 1);
+  const own = ownProse(area);
+  if (own.length) lines.push(`${level ? 'também há texto corrido' : 'texto corrido, por linha'} em ${areaFile(area.name)}: ${outline(own, level ? 12 : 60)}`);
+  if (level >= 2) lines.push(`(resumido; texto completo em ${areaFile(area.name)})`);
+  return lines;
+}
+
+/** Tudo o que uma área guarda, item a item: regras, decisões, armadilhas, caminhos rejeitados e os trechos de texto corrido. */
+function areaItems({ name, rules, decisions, traps, rejected, prose }) {
+  const named = (kind, list) => list.map((line) => ({ name, kind, slug: /\*\*(.+?)\*\*/.exec(line)?.[1] ?? oneLine(line.replace(/^- /, ''), 40), line }));
+  return [
+    ...[...rules].map(([slug, rule]) => ({ name, kind: 'regras', slug, line: `- ${name}/${slug}: ${rule.text}` })),
+    ...named('decisões', decisions), ...named('armadilhas', traps), ...named('já rejeitado', rejected),
+    ...prose.map((passage) => ({ name, kind: PROSE, slug: passage.title, line: passage.text, passage })),
+  ];
+}
+
+/** Palavras de um texto para comparar com outro: o começo, que junta "devolver" e "devolução", e a inteira, que separa um nome de função dos parecidos. */
+const searchWords = (text) => squash(text).split(' ').filter((word) => word.length > 1 && !STOPWORDS.has(word) && !VAGUE.has(word)).flatMap((word) => (word.length > 5 && /[a-z]/.test(word) ? [word.slice(0, 5), `=${word}`] : [word]));
+
+/**
+ * Quanto cada texto fala do assunto, como num buscador (BM25): pesa mais a palavra rara no conjunto e a que o assunto repete,
+ * e um texto curto vale mais que um comprido com as mesmas palavras. `least`: quantas palavras diferentes do assunto o texto precisa ter.
+ */
+function scores(texts, about, least = 1) {
+  const wanted = new Map();
+  for (const word of searchWords(about)) wanted.set(word, (wanted.get(word) ?? 0) + 1);
+  const rows = texts.map((text) => {
+    const words = searchWords(text);
+    const found = new Map();
+    for (const word of words) if (wanted.has(word)) found.set(word, (found.get(word) ?? 0) + 1);
+    return { found, size: words.length };
+  });
+  const average = rows.reduce((sum, { size }) => sum + size, 0) / rows.length || 1;
+  const uses = new Map();
+  for (const { found } of rows) for (const word of found.keys()) uses.set(word, (uses.get(word) ?? 0) + 1);
+  const weight = (word) => Math.log(1 + (rows.length - uses.get(word) + 0.5) / (uses.get(word) + 0.5)) * (1 + Math.log(wanted.get(word)));
+  const enough = Math.min(least, [...wanted.keys()].filter((word) => !word.startsWith('=')).length);
+  return rows.map(({ found, size }) => [...found.keys()].filter((word) => !word.startsWith('=')).length < enough ? 0 : [...found].reduce((sum, [word, times]) => sum + (weight(word) * times * 2.2) / (times + 0.3 + (0.9 * size) / average), 0));
+}
+
+/** Áreas grandes demais para ir inteiras: o que fala do assunto vai completo, o resto só pelo nome, com o arquivo em que está. */
+function focusedPack(names, areas, budget, about) {
+  const all = [...areas.values()].flatMap(areaItems);
+  const points = scores(all.map((item) => item.line), about);
+  // O que vale no projeto inteiro entra sempre. Texto corrido, se não for curto, só o que fala do assunto perto do que fala o melhor trecho.
+  const ranked = all.map((item, index) => ({ item, points: item.name === COMMON_AREA && item.kind !== PROSE ? Infinity : points[index] })).filter(({ item }) => names.includes(item.name)).sort((a, b) => b.points - a.points);
+  const bestProse = ranked.find(({ item }) => item.kind === PROSE)?.points ?? 0;
+  const items = names.flatMap((name) => all.filter((item) => item.name === name));
+  const whole = new Set();
+  const render = () => names.flatMap((name) => {
+    const area = areas.get(name);
+    const mine = items.filter((item) => item.name === name);
+    const kinds = unique(mine.map((item) => item.kind)).filter((kind) => kind !== PROSE);
+    const prose = mine.filter((item) => item.kind === PROSE && whole.has(item)).map(({ passage }) => passage);
+    const rest = ranked.filter(({ item }) => item.name === name && item.kind === PROSE && !prose.some(({ title }) => title === item.slug)).map(({ item }) => item.passage);
+    const left = kinds.map((kind) => [kind, mine.filter((item) => item.kind === kind && !whole.has(item))]).filter(([, list]) => list.length);
+    return [
+      ...areaHead(area),
+      ...kinds.flatMap((kind) => {
+        const lines = mine.filter((item) => item.kind === kind && whole.has(item)).map((item) => item.line);
+        return lines.length && kind !== 'regras' ? [`${kind}:`, ...lines] : lines;
+      }),
+      ...(left.length ? [`só pelo nome, porque não parecem falar deste pedido (texto completo em ${areaFile(name)}): ${left.map(([kind, list]) => `${kind} ${list.map((item) => item.slug).join(', ')}`).join('; ')}`] : []),
+      ...(prose.length ? [`texto corrido de ${areaFile(name)} que fala deste pedido (a sua mudança desmente um trecho? corrija-o no mesmo trabalho):`] : []),
+      ...prose.flatMap((passage) => [`[${passage.title}, linhas ${span(passage)}]`, passage.text.replace(/^#{1,6} .*\n+/, '')]),
+      ...(rest.length ? [`outros trechos ${prose.length ? 'do arquivo' : `de ${areaFile(name)}`}, do mais próximo do pedido ao mais distante: ${outline(rest, 8)}`] : []),
+      '',
+    ];
+  }).join('\n').trimEnd();
+  const costOf = (item) => item.line.length + (item.kind === PROSE ? 30 : -item.slug.length);
+  let room = budget - render().length;
+  const short = ranked.reduce((sum, { item }) => sum + (item.kind === PROSE ? costOf(item) : 0), 0) <= Math.min(room, 4_000);
+  for (const { item, points: own } of ranked) {
+    if (costOf(item) > room || (!short && item.kind === PROSE && own < bestProse * 0.4)) continue;
+    room -= costOf(item);
+    whole.add(item);
+  }
+  return render();
+}
+
+/** O que ler das áreas antes de mexer nelas. `about`: o assunto, para escolher o que vai inteiro quando não cabe tudo. */
+function contextPack(names, areas, { budget = 16_000, about = '' } = {}) {
+  const known = unique([COMMON_AREA, ...names]).filter((name) => areas.has(name));
+  const everything = known.flatMap((name) => [...areaCard(areas.get(name)), '']).join('\n').trimEnd();
+  const hasSubject = stems(about).size > 0;
+  if (everything.length <= budget && !(hasSubject && known.some((name) => ownProse(areas.get(name)).length))) return everything;
+  if (hasSubject) return focusedPack(known, areas, budget, about);
+  let text = '';
+  for (let level = 0; level <= 5; level++) {
+    text = known.flatMap((name) => [...areaCard(areas.get(name), level), '']).join('\n').trimEnd();
+    if (text.length <= budget) break;
+  }
+  return text;
+}
+
+function suggestAreas(text, areas, limit = 4) {
+  const flat = ` ${squash(text)} `;
+  const words = new Set(flat.trim().split(' '));
+  const has = (term) => (term.includes(' ') ? flat.includes(` ${term} `) : words.has(term) || words.has(`${term}s`) || (term.endsWith('s') && words.has(term.slice(0, -1))));
+  const byName = [...areas.values()]
+    .map((area) => {
+      const terms = unique([area.name.split('/').at(-1), ...area.keywords].map(squash).filter(Boolean));
+      const summary = unique(squash(area.summary).split(' ')).filter((word) => word.length > 4 && words.has(word)).length;
+      return { name: area.name, score: terms.filter(has).length * 3 + summary };
+    })
+    .filter(({ name, score }) => score >= 3 && name !== COMMON_AREA)
+    .sort((a, b) => b.score - a.score)
+    .map(({ name }) => name);
+  // Área de projeto antigo, quase sem palavras-chave: quem fala por ela é o texto corrido.
+  const prose = [...areas.values()].filter(({ name }) => name !== COMMON_AREA).flatMap(areaItems).filter(({ kind }) => kind === PROSE);
+  const points = scores(prose.map(({ line }) => line), text);
+  const byText = unique(prose.map((item, index) => ({ item, points: points[index] })).filter((hit) => hit.points > 0).sort((a, b) => b.points - a.points).map(({ item }) => item.name));
+  return unique([...byName.filter((name) => !areas.get(name).prose.length), ...byText, ...byName]).slice(0, limit);
+}
+
+// ───────────────────────────────────────────── o que já foi escrito fora das áreas
+
+/** Os MDs de docs/ que não são área nem índice, em trechos. `owner` junta os arquivos de uma mesma SPEC. */
+function writtenPassages(folders = ['docs']) {
+  const found = [];
+  const walk = (dir) => {
+    if (!exists(dir)) return;
+    for (const entry of fs.readdirSync(at(dir), { withFileTypes: true })) {
+      const file = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) {
+        // A SPEC aberta fica de fora: quem procura já tem o pedido dela na mão.
+        if (file !== 'docs/features' && file !== 'docs/active') walk(file);
+      } else if (entry.name.endsWith('.md') && file !== 'docs/INDEX.md') {
+        const owner = /^docs\/\w+\/SPEC-\d{8}-\d{4}[^/]*(?=\/)/.exec(file)?.[0] ?? file;
+        for (const passage of splitPassages(read(file))) found.push({ ...passage, file, owner });
+      }
+    }
+  };
+  folders.forEach(walk);
+  return found;
+}
+
+/** O título de uma SPEC ou demanda; sem título, a primeira frase do objetivo. */
+function documentTitle(owner) {
+  const text = read(owner.endsWith('.md') ? owner : `${owner}/main.md`);
+  const title = /^# (?:SPEC-[\w-]+)?[ \t]*(?::|—|-)?[ \t]*(.*)$/m.exec(text)?.[1].trim() ?? '';
+  const goal = text.slice(Math.max(text.search(/^## /m), 0)).split('\n').find((line) => line.trim() && !/^[#>|]/.test(line.trim())) ?? '';
+  return oneLine((title || goal || text).replace(/\*\*/g, ''), 170);
+}
+
+/** SPECs encerradas e demandas guardadas sobre o mesmo assunto, cada uma com os trechos que mais falam dele. */
+function precedents(about, limit = 5) {
+  // O cabeçalho de uma SPEC é só controle: data, status, dependências.
+  const passages = writtenPassages(['docs/archive', 'docs/discard', 'docs/future']).filter(({ section, file, owner, text }) => (section || file === owner || !file.endsWith('/main.md')) && !(file.endsWith('/journal.md') && /^- .* · \*\*/m.test(text)));
+  const points = scores(passages.map(({ title, text }) => `${title} ${text}`), about, 3);
+  const ranked = passages.map((passage, index) => ({ ...passage, points: points[index] })).filter((hit) => hit.points > 0).sort((a, b) => b.points - a.points);
+  const groups = new Map();
+  for (const hit of ranked) {
+    if (hit.points < ranked[0].points * 0.4) break;
+    const mine = groups.get(hit.owner) ?? [];
+    if (mine.length < 3 && !mine.some(({ file, title }) => file === hit.file && title === hit.title)) groups.set(hit.owner, [...mine, hit]);
+  }
+  const list = [...groups].slice(0, limit);
+  if (!list.length) return [];
+  return [
+    'já escrito sobre isto, do mais próximo ao mais distante. Explica por que o código é assim e o que já deu errado; leia os trechos que decidem algo do seu desenho, não o arquivo todo:',
+    ...list.flatMap(([owner, hits]) => [
+      `- ${owner}: ${documentTitle(owner)}`,
+      `  trechos: ${hits.map((hit) => `${hit.file === owner ? 'linhas ' : `${hit.file.slice(owner.length + 1)}:`}${span(hit)} "${oneLine(hit.title, 60)}"`).join(' · ')}`,
+    ]),
+  ];
+}
+
+const VAGUE = new Set('nao porque tambem entao ainda dele dela deles delas quem hoje assim apenas mais menos como quando onde qual este esta esse essa isso cada todo toda todos todas tudo nada nunca sem so sobre entre ate depois antes mesmo mesma outro outra seu sua tem ter vai pode deve fica ficar passa passar vale regra regras nova novo novas novos seja parte'.split(' '));
+/** Começo das palavras que dizem algo: "devolução", "devoluções" e "devolver" contam como a mesma. */
+const stemList = (text) => squash(text).split(' ').filter((word) => word.length >= 4 && /[a-z]/.test(word) && !STOPWORDS.has(word) && !VAGUE.has(word)).map((word) => word.slice(0, 5));
+export const stems = (text) => new Set(stemList(text));
+
+/** Quanto da frase mais curta está dita na outra, de 0 a 1. Compara palavras: em texto longo, pares de letras fazem quase tudo parecer igual. */
+export function sameIdea(a, b) {
+  const [short, long] = [stems(a), stems(b)].sort((x, y) => x.size - y.size);
+  return short.size ? [...short].filter((stem) => long.has(stem)).length / short.size : 0;
+}
+
+/**
+ * Regras de áreas que ninguém abriu, mas que falam do mesmo assunto. Palavra rara no projeto pesa mais que palavra comum.
+ * Um pedido inteiro traz muitas palavras, então a regra precisa ter boa parte das dela ali; numa busca curta (`search`), uma palavra rara basta.
+ */
+export function relatedRules(text, areas, skip, { search = false, limit = search ? 6 : 5 } = {}) {
+  const rules = [...areas.values()].flatMap((area) => [...area.rules].map(([slug, rule]) => ({ area: area.name, key: `${area.name}/${slug}`, text: rule.text, stems: [...stems(rule.text)] })));
+  const seen = new Map();
+  for (const rule of rules) for (const stem of rule.stems) seen.set(stem, (seen.get(stem) ?? 0) + 1);
+  const weigh = (list) => list.reduce((total, stem) => total + Math.log((rules.length + 1) / seen.get(stem)), 0);
+  const subject = stems(text);
+  return rules
+    .filter(({ area, key }) => area !== COMMON_AREA && !skip.has(area) && !skip.has(key))
+    .map((rule) => {
+      const shared = rule.stems.filter((stem) => subject.has(stem));
+      if (search) return { ...rule, score: weigh(shared) };
+      return { ...rule, score: shared.length < 2 ? 0 : weigh(shared) ** 2 / (weigh(rule.stems) || 1) };
+    })
+    .filter(({ score }) => score > (search ? 0.4 : 0.65) * Math.log(rules.length + 1))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
+}
+const relatedLines = (title, found) => (found.length ? [title, ...found.map(({ key, text }) => `- ${key}: ${oneLine(text, 260)}`)] : []);
+
+/** Regras vizinhas que o contrato não cita. Quem emenda o contrato não recebe de novo as que já viu. */
+function uncited(spec, areas) {
+  const shown = spec.state('vizinhas', []);
+  const text = [spec.title, spec.request, ...spec.contract.map((item) => item.text)].join('\n');
+  const found = relatedRules(text, areas, new Set([...spec.areas, ...spec.contract.map((item) => item.key)])).filter(({ key }) => !shown.includes(key));
+  if (found.length) spec.save('vizinhas', [...shown, ...found.map(({ key }) => key)]);
+  return relatedLines('regras de outras áreas sobre o mesmo assunto. Se alguma se aplica aqui, cumpra e cite a chave no teste, sem mexer no contrato:', found);
+}
+
+/** Nomes de áreas vindos da linha de comando. "+nome" cria área; nome desconhecido é erro, para não nascer área por engano. */
+function resolveAreas(list, areas) {
+  return list.map((name) => {
+    const fresh = name.startsWith('+');
+    const clean = ownerOf(fresh ? name.slice(1) : name, areas);
+    if (areas.has(clean)) return clean;
+    if (!new RegExp(`^${SLUG}(?:/${SLUG})*$`).test(clean)) fail(`nome de área inválido: ${clean} (use minúsculas, números e hífen)`);
+    if (fresh) return clean;
+    const options = closest(clean, [...areas.keys()], 0.4);
+    return fail(`área desconhecida: ${clean}.${options.length ? ` Parecidas: ${options.join(', ')}.` : ''} Para criar, escreva +${clean}`);
+  });
+}
+
+// ───────────────────────────────────────────── próximo passo
+
+const SIZES = { P: 'um comportamento, uma área', M: 'várias regras ou contrato novo', G: 'módulo novo, várias áreas ou mudança difícil de desfazer' };
+
+/** O porte se escolhe antes de ler o código; P que cresceu passa a ser tratado como M. */
+const isSmall = (spec) => spec.size === 'P' && spec.contract.length <= 3;
+
+/** Revisão por alguém que não escreveu o código: sempre no G; no M, quando o risco paga o custo. */
+function reviewReason(spec, changed) {
+  if (spec.size === 'G') return 'porte G';
+  const sensitive = isSmall(spec) ? [] : unique(spec.contract.filter((item) => item.key.includes('/')).map((item) => splitKey(item.key)[0])).filter((area) => (manifest().areas_sensiveis ?? []).includes(area));
+  if (sensitive.length) return `mexe em área sensível (${sensitive.join(', ')})`;
+  const lines = [...diffLines(spec, changed.filter((file) => !isTest(file))).values()].reduce((total, { added, removed }) => total + added.length + removed.length, 0);
+  return lines > 400 ? `${lines} linhas de código mudaram` : null;
+}
+
+const reviewCall = () => `subagente spec-revisor (sem ele, um de uso geral): "Rode \`${TOOL} revisao\` em ${shown(root)} e faça o que ele diz."`;
+
+const taskDone = (task, status, changed) => {
+  const mine = status.filter((item) => task.keys.includes(item.key));
+  return task.files.some((file) => changed.includes(file)) && mine.every((item) => item.ok);
+};
+
+function waveLines(spec, status, changed) {
+  const { waves, notes } = planWaves(spec.tasks);
+  const lines = [];
+  const current = waves.findIndex((wave) => wave.some((task) => !taskDone(task, status, changed)));
+  waves.forEach((wave, index) => {
+    const state = current === -1 || index < current ? 'feita' : index === current ? 'agora' : 'depois';
+    lines.push(`onda ${index + 1} (${state}): ${wave.map((task) => `T${task.number} ${task.title}`).join(' | ')}`);
+  });
+  lines.push(...notes.map((note) => `  ${note}`));
+  if (current >= 0) {
+    const open = waves[current].filter((task) => !taskDone(task, status, changed));
+    lines.push(
+      open.length > 1
+        ? `próximo: dispare ${open.length} subagentes na mesma mensagem, um por tarefa, cada um só com este pedido: "Rode \`${TOOL} tarefa <n>\` em ${shown(root)} e faça o que ele diz." (${open.map((task) => `T${task.number}`).join(', ')})`
+        : `próximo: faça a T${open[0].number} aqui mesmo (${TOOL} tarefa ${open[0].number} mostra o recorte dela)`,
+    );
+  }
+  return { lines, open: current >= 0 };
+}
+
+const closeHint = (spec, lead = 'próximo: feche', reviewed = false) => [
+  `${lead}, contando o que a próxima pessoa não veria no código${spec.size === 'P' ? ' (se houver)' : ''}, uma frase por item:`,
+  `  ${TOOL} fechar --mensagem "<o commit, no estilo do projeto; rodapé de coautoria, se você usa, vai aqui>" - <<'FIM'`,
+  ...(reviewed ? ['  achado 1: o que você corrigiu, ou por que não procede (uma linha por achado da revisão)'] : []),
+  '  - area decisão nome-curto: o que foi escolhido e o que se perde com isso',
+  '  - area armadilha nome-curto: o que engana quem mexe aqui',
+  '  - area rejeitado nome-curto: caminho descartado e por quê',
+  '  FIM',
+  `  Ele roda os testes, confere provas, diff e força dos testes, leva as regras do contrato para as áreas e commita código e docs juntos. Faltou algo, ele diz tudo de uma vez e não grava nada (${TOOL} ajuda fechar).`,
+];
+
+function nextSteps(spec, status, changed) {
+  if (spec.contract.length === 0) return [`próximo: escreva o contrato (${TOOL} contrato - <<'FIM')`];
+  if (spec.tasks.length) {
+    const { lines, open } = waveLines(spec, status, changed);
+    if (open) return lines;
+  }
+  const missing = status.filter((item) => !item.ok);
+  if (missing.length) {
+    const screen = missing.some((item) => item.check?.kind === 'manual') && changed.some((file) => /\.(?:[jt]sx|vue|svelte|css|scss|html|dart)$/.test(file));
+    return [`falta ${plural(missing.length, 'prova', 'provas')}:`, ...missing.map((item) => `  ${item.key}: ${item.missing}`), ...(screen ? ['  o que olhar numa tela: .claude/skills/spec-testar/tela.md'] : [])];
+  }
+  const review = spec.state('revisao');
+  const reason = review ? null : reviewReason(spec, changed);
+  if (reason) {
+    return [
+      `próximo: revisão independente (${reason}), com um ${reviewCall()} Já está rodando? Só espere o relatório.`,
+      ...closeHint(spec, 'Com o relatório, vá direto ao fechar', true),
+    ];
+  }
+  const unanswered = (review?.achados ?? []).filter((finding) => !finding.resposta && finding.nivel !== 'menor');
+  if (unanswered.length) return ['achados da revisão sem resposta:', ...unanswered.map((finding) => `  ${finding.n}. [${finding.nivel}] ${finding.texto}`), `próximo: corrija o que procede, sem medir de novo o que já veio medido, e responda cada um direto no fechar ("achado 1: corrigido em ...")`];
+  return closeHint(spec);
+}
+
+function statusLines(spec, status) {
+  return status.map((item) => `- [${item.ok ? 'x' : ' '}] ${contractText(item)}`);
+}
+
+/** As caixas do contrato são calculadas; a ferramenta só as reflete no arquivo. */
+function markContract(spec, status) {
+  const done = new Map(status.map((item) => [item.key, item.ok]));
+  const section = spec.sections.find(({ title }) => title && plain(title) === 'contrato');
+  if (!section) return spec;
+  const lines = section.lines.map((line) => {
+    const item = /^\s/.test(line) ? null : parseContractLine(line);
+    return item ? contractLine(item, done.get(item.key)) : line;
+  });
+  return lines.join('\n') === section.lines.join('\n') ? spec : saveSections(spec, { Contrato: lines.join('\n') });
+}
+
+/** Acrescenta ou atualiza linhas do contrato e troca as seções enviadas; o que não veio fica como está. */
+function mergeText(spec, input) {
+  const [head, ...sections] = splitSections(input);
+  const loose = [...head.lines];
+  const replacements = {};
+  for (const { title, lines } of sections) {
+    if (plain(title) === 'contrato') loose.push(...lines);
+    else if (plain(title) === 'memoria') replacements['Memória'] = unique([...spec.memory, ...lines.filter((line) => line.trim())]).join('\n');
+    else replacements[title] = lines.join('\n');
+  }
+  const current = spec.sections.find(({ title }) => title && plain(title) === 'contrato')?.lines.filter((line) => line.trim() && !line.startsWith('<!--')) ?? [];
+  for (const line of loose.filter((text) => text.trim())) {
+    const item = /^\s/.test(line) ? null : parseContractLine(line);
+    if (!item) {
+      current.push(line);
+      continue;
+    }
+    const index = current.findIndex((other) => !/^\s/.test(other) && parseContractLine(other)?.key === item.key);
+    if (index >= 0) current[index] = contractLine(item);
+    else current.push(contractLine(item));
+  }
+  if (loose.some((text) => text.trim())) replacements.Contrato = current.join('\n');
+  return Object.keys(replacements).length ? saveSections(spec, replacements) : spec;
+}
+
+// ───────────────────────────────────────────── mapa do código
+
+const mapFile = (spec, name) => `${spec.dir}/mapa-${name}.md`;
+const mapNames = (spec) => fs.readdirSync(at(spec.dir)).map((entry) => /^mapa-(.+)\.md$/.exec(entry)?.[1]).filter(Boolean).sort();
+const CITED_PATH = /[\w.@-]+(?:\/[\w.@-]+)+/g;
+
+/** Uma linha que lembra do mapa: quem teve o contexto resumido volta por ela, e não relendo o código. */
+function mapLine(spec) {
+  const names = mapNames(spec);
+  return names.length ? [`mapa do código: ${names.map((name) => `${name} (${plural(lineCount(mapFile(spec, name)), 'linha', 'linhas')})`).join(', ')}. ${TOOL} mapa mostra: leia-o em vez de reler os arquivos`] : [];
+}
+
+/** O que os mapas dizem sobre os arquivos de uma tarefa, até onde couber. */
+function mapFor(spec, files, budget = 9_000) {
+  const names = files.map((file) => path.posix.basename(file));
+  const passages = mapNames(spec).flatMap((name) => splitPassages(read(mapFile(spec, name))).map(({ text }) => ({ name, text, hits: names.reduce((sum, file) => sum + text.split(file).length - 1, 0) })));
+  const useful = passages.filter(({ hits }) => hits);
+  let room = budget;
+  const kept = new Set([...useful].sort((a, b) => b.hits - a.hits).filter(({ text }) => (text.length <= room ? ((room -= text.length), true) : false)));
+  const more = unique(useful.filter((passage) => !kept.has(passage)).map(({ name }) => name));
+  return [...useful.filter((passage) => kept.has(passage)).map(({ text }) => text), ...(more.length ? [`(há mais sobre os seus arquivos: ${TOOL} mapa ${more.join(' ou mapa ')})`] : [])];
+}
+
+/** Referências de um mapa que o código desmente: arquivo que não existe, ou linha depois do fim. */
+function wrongReferences(text) {
+  const cited = unique([...text.matchAll(/((?:[\w.@-]+\/)+[\w.@-]+\.\w+):(\d+)/g)].map(([, file, line]) => `${file}:${line}`));
+  return cited.filter((reference) => {
+    const [, file, line] = /^(.*):(\d+)$/.exec(reference);
+    return !exists(file) || Number(line) > lineCount(file);
+  });
+}
+
+/** Quanto código a memória cita sobre um pedido. Mais que isto não cabe no contexto de quem ainda vai desenhar e escrever. */
+const TOO_MUCH_CODE = 350_000;
+function codeCited(text) {
+  const files = unique([...text.matchAll(CITED_PATH)].map(([file]) => file.replace(/\.+$/, ''))).filter((file) => !isDocs(file) && exists(file) && fs.statSync(at(file)).isFile());
+  return files.reduce((sum, file) => ({ files: sum.files + 1, lines: sum.lines + lineCount(file), chars: sum.chars + read(file).length }), { files: 0, lines: 0, chars: 0 });
+}
+
+function readingPlan({ files, lines, chars }) {
+  if (chars < TOO_MUCH_CODE) return [];
+  return [
+    `código citado acima: ${plural(files, 'arquivo', 'arquivos')}, ${lines} linhas, uns ${Math.round(chars / 3_500)} mil tokens. Não cabe no seu contexto junto com o trabalho: quando ele enche, vira resumo, e você relê tudo.`,
+    'Não comece lendo. Mande subagentes mapearem em paralelo, um por módulo, com o pedido que este comando monta:',
+    `  ${TOOL} mapa <módulo> --ler <arquivos>`,
+    '',
+  ];
+}
+
+// ───────────────────────────────────────────── comandos do ciclo
+
+const commands = {};
+
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+const onProtected = () => manifest().ramos_protegidos.includes(currentBranch());
+
+function dirtyFiles() {
+  const files = unique([...gitList(['diff', '--name-only', '--no-renames', '--relative', headCommit() || EMPTY_TREE]), ...untracked()]).filter((file) => !isDocs(file));
+  return Object.fromEntries(files.map((file) => [file, blobOf(file)]));
+}
+
+const contractHelp = (size, area, mapFirst = false) => [
+  ...(size === 'G' ? ['porte G: leia antes .claude/skills/spec-levantar/grande.md (como fatiar, mapear o código, desenhar e dividir em tarefas paralelas)'] : []),
+  `próximo: ${mapFirst ? 'com o mapa na mão,' : 'leia o código que importa e'} escreva o contrato, uma linha por regra que nasce, muda ou morre:`,
+  '',
+  `${TOOL} contrato - <<'FIM'`,
+  `nova ${area}/<regra>: comportamento novo, com os números e limites`,
+  `muda ${area}/<regra existente>: texto novo da regra (o teste que a cita muda junto)`,
+  `remove ${area}/<regra existente>: por que deixa de valer`,
+  `vale ${area}/<regra existente>: só se o código a descumpria, ou se você teve de interpretá-la aqui`,
+  'entrega <nome>: o que não vira regra | manual: como conferir      (ou | comando: `...`)',
+  '## Fora',
+  '- o que alguém poderia esperar e não entra',
+  ...(size === 'P' ? [] : ['## Desenho', size === 'G' ? 'módulos, interfaces com assinatura, dados, ordem de entrada em produção, riscos' : '(só se houver decisão que o código não mostra)']),
+  ...(size === 'G' ? ['## Tarefas', `- T1 título | arquivos: src/a.js, test/a.test.js | regras: ${area}/x | depende: T2`] : []),
+  'FIM',
+  '',
+  'Poucas linhas, e cheias: o que se decide junto fica junto. Costuma dar de 1 a 3 no P, de 3 a 8 no M e até 25 no G.',
+  'Regra antiga que só se aplica não ganha linha: cumpra, e cite a chave dela no teste que a exercita. O fechamento recolhe essas citações.',
+  'Chaves curtas, em minúsculas com hífen. O texto de nova e muda vira a memória da área: escreva a regra como ela vai valer, sem "hoje", "agora" nem "passa a". "(suposto)" no fim da linha marca o que você decidiu sem o usuário; ele vê isso no fechamento.',
+  'Cada linha precisa de um teste que cite a chave, no título ou num comentário.',
+  'Não precisa nascer completo: linha a mais entra a qualquer hora, linha mudada pede --motivo, linha a menos só com a palavra do usuário.',
+];
+
+/** Na entrada da abertura, o pedido vem antes e o contrato depois. Linha de contrato torta fica no contrato, onde vira erro: no pedido ela sumiria calada. */
+const LOOKS_LIKE_CONTRACT = /^(?:- )?(?:\[.\] )?(?:nova|muda|vale|remove) \S*\/\S*:/;
+const CONTRACT_SECTION = /^## (?:Contrato|Fora|Desenho|Tarefas)\s*$/i;
+function splitOpening(input) {
+  const lines = input.split('\n');
+  const isLine = (line) => Boolean(parseContractLine(line)) || LOOKS_LIKE_CONTRACT.test(line.trim());
+  if (!lines.some(isLine)) return { request: input, contract: '' };
+  const start = lines.findIndex((line) => isLine(line) || CONTRACT_SECTION.test(line));
+  return { request: lines.slice(0, start).join('\n').trim(), contract: lines.slice(start).join('\n') };
+}
+
+/** SPEC aberta na principal: alguém fez o merge antes de fechar, e ali ela trava toda demanda nova. */
+const strayOpen = (open) => open.map((id) => `${id} chegou à ${currentBranch()} sem ter sido fechada. Feche na branch dela e traga de novo: git switch ${loadSpec('active', id).branch} (com -c, se a branch não existe mais)`).join('\n');
+
+commands.abrir = async (rest, flags) => {
+  const areas = loadAreas();
+  const open = specDirs('active');
+  const words = rest.filter((word) => word !== '-');
+  if (open.length && flags['inclui-alteracoes'] && !words.length) {
+    const spec = activeSpec(flags);
+    spec.save('abertura', { ...spec.state('abertura', {}), sujos: {} });
+    return say(`${spec.id}: o que já estava alterado antes agora faz parte dela`);
+  }
+  if (open.length && onProtected()) fail(strayOpen(open));
+  if (open.length) fail(`já existe SPEC ativa nesta branch: ${open.join(', ')}\nContinue (${TOOL} status) e feche. Se a outra é mais urgente: ${TOOL} pausar "<onde parou>", git switch ${loadSpec('active', open[0]).base} e abra de lá.`);
+  if (!words.length) fail(`uso: ${TOOL} abrir "<título curto>" --porte P|M|G --areas a,b\n${Object.entries(SIZES).map(([size, text]) => `  ${size}: ${text}`).join('\n')}`);
+  const slug = words.length === 1 && exists(`docs/future/${words[0]}.md`) ? words[0] : slugify(words.join(' '), 8);
+  const size = String(flags.porte ?? 'M').toUpperCase();
+  if (!SIZES[size]) fail(`porte inválido: ${flags.porte}. Use P, M ou G`);
+
+  const stub = `docs/future/${slug}.md`;
+  const stored = exists(stub) ? read(stub) : '';
+  // Demanda que veio de uma versão antiga do SDD volta com o id que tinha: é por ele que commits, provas e outras SPECs a citam.
+  const former = /^Id na versão antiga: (SPEC-\d{8}-\d{4}-[\w-]+)\s*$/m.exec(stored)?.[1];
+  const taken = former && ['active', 'archive', 'discard'].some((phase) => specDirs(phase).some((other) => other.startsWith(former.slice(0, 18))));
+  const fromFuture = stored.replace(FUTURE_FIELDS, '').trim();
+  const input = splitOpening(hideSecrets(await readInput(rest.includes('-'))));
+  // Resposta a uma pergunta com opções não é pedido.
+  const prompt = userPrompts().filter(({ pergunta }) => !pergunta).at(-1);
+  const lastPrompt = prompt?.texto ?? '';
+  const file = typeof flags.pedido === 'string' ? path.resolve(flags.pedido) : null;
+  if (file && !fs.existsSync(file)) fail(`não achei o arquivo do pedido: ${flags.pedido}`);
+  const guessed = !file && !input.request && !fromFuture;
+  const request = hideSecrets((file ? fs.readFileSync(file, 'utf8') : input.request || fromFuture || lastPrompt).replace(/\r\n/g, '\n').trim());
+  const phrase = words.join(' ').trim();
+  const title = (/\s/.test(phrase) ? phrase : phrase.replace(/-/g, ' ')).replace(/^./, (char) => char.toUpperCase());
+
+  const chosen = flags.areas ? resolveAreas(splitList(flags.areas), areas) : suggestAreas(`${title} ${request}`, areas);
+  if (!chosen.length) fail(`diga as áreas com --areas a,b (+nome cria uma nova).\nÁreas: ${[...areas.keys()].join(', ') || '(nenhuma ainda)'}`);
+
+  const before = flags['inclui-alteracoes'] ? {} : dirtyFiles();
+  let branch = currentBranch();
+  const created = !branch || onProtected();
+  const base = created ? branch || headCommit() : manifest().ramos_protegidos.find((name) => git(['rev-parse', '--verify', '-q', name], { soft: true }).ok) ?? branch;
+  const claimed = claims().find((claim) => !claim.over && (claim.id === former || claim.id.slice(19) === slug));
+  if (claimed) fail(`${claimed.id} já está em desenvolvimento${claimed.who ? `, por ${claimed.who}` : ''}, na branch ${claimed.branch}: git switch ${claimed.branch}\nSe aquele trabalho foi abandonado, apague ${claimFile(claimed.id)} e abra de novo.`);
+  if (created) {
+    branch = `spec/${slug}`;
+    const result = git(['switch', '-c', branch], { soft: true });
+    if (!result.ok) fail(`não consegui criar a branch ${branch}: ${result.err.trim()}\nSe ela já existe, continue nela: git switch ${branch}`);
+  }
+  const id = former && !taken ? former : `SPEC-${now().replace(/[-:]/g, '').replace(' ', '-')}-${slug}`;
+  const dir = `docs/active/${id}`;
+  write(`${dir}/main.md`, [
+    `# ${id}: ${title}`,
+    '',
+    `**Porte:** ${size} | **Áreas:** ${chosen.join(', ')} | **Branch:** ${branch} | **Base:** ${base}`,
+    ...(stored.match(FUTURE_FIELDS) ?? []).map((line) => line.trim()).filter((line) => line !== `Id na versão antiga: ${id}`),
+    '',
+    '## Pedido',
+    '',
+    ...(request || '(escreva aqui o pedido do usuário, com as palavras dele)').split('\n').map((line) => `> ${line}`.trimEnd()),
+    '',
+    '## Contrato',
+    '',
+    '## Memória',
+    '',
+  ].join('\n'));
+  // Várias SPECs podem nascer do mesmo pedido: a história de cada uma começa onde a da anterior parou.
+  const since = Math.max(prompt?.ms ?? Date.now(), ...marks().map((mark) => mark.em));
+  // Em texto: treze dígitos seguidos parecem número de cartão para quem procura segredo no projeto.
+  writeJson(`${dir}/.estado/abertura.json`, { em: now(), hora: new Date().toISOString(), desde: new Date(Math.min(since, Date.now())).toISOString(), base: headCommit() || EMPTY_TREE, sujos: before, ...(id === former ? { id_antigo: id } : {}), ...(stored ? { guardada: slug } : {}) });
+  if (stored) fs.rmSync(at(stub));
+
+  const others = specsInOtherBranches().filter((spec) => spec.keys.some(({ key }) => chosen.includes(splitKey(key)[0])) || spec.areas?.some((area) => chosen.includes(area)));
+  const dirty = Object.keys(before);
+  say(
+    `aberta: ${id} · porte ${size} · branch ${branch}${created ? ` (criada a partir de ${base})` : ''}`,
+    `arquivo: ${dir}/main.md${request ? '' : ' (o pedido ficou em branco: preencha com as palavras do usuário)'}`,
+    ...(guessed && request ? [`pedido, pela última mensagem do usuário: "${oneLine(request, 160)}". Se não é este, troque em ## Pedido`] : []),
+    ...(flags.areas ? [] : [`áreas escolhidas pelas palavras do pedido: ${chosen.join(', ')}`]),
+    ...(dirty.length ? [`já estavam alterados e ficam fora desta SPEC: ${dirty.slice(0, 8).join(', ')}${dirty.length > 8 ? '…' : ''}`, `  se fazem parte dela: ${TOOL} abrir --inclui-alteracoes`] : []),
+    ...others.map((spec) => `em voo na branch ${spec.branch}: ${spec.title} (${spec.keys.map(({ action, key }) => `${action} ${key}`).join(', ') || spec.areas.join(', ')})`),
+    ...(git(['remote'], { soft: true }).out.trim() ? [`outro clone só fica sabendo desta SPEC com ${TOOL} avisar`] : []),
+  );
+  if (input.contract) say(acceptContract(mergeText(loadSpec('active', id), input.contract), areas));
+  else {
+    const related = relatedLines('regras de outras áreas sobre o mesmo assunto (se alguma se aplica aqui, cumpra e cite a chave no teste):', relatedRules(`${title}\n${request}`, areas, new Set(chosen)));
+    const written = precedents(`${title}\n${request}`);
+    const pack = contextPack(chosen, areas, { budget: size === 'G' ? 22_000 : 16_000, about: `${title}\n${request}` });
+    const plan = readingPlan(codeCited(`${request}\n${pack}`));
+    say('', pack, '', ...(related.length ? [...related, ''] : []), ...(written.length ? [...written, ''] : []), ...plan, ...contractHelp(size, chosen[0], plan.length > 0));
+  }
+  return 0;
+};
+
+commands.contexto = async (rest) => {
+  const areas = loadAreas();
+  const named = rest.flatMap((word) => word.split(',')).filter(Boolean);
+  const byName = named.length && named.every((name) => areas.has(name));
+  const names = byName ? named : suggestAreas(rest.join(' '), areas);
+  const related = byName ? [] : relatedLines('regras de outras áreas sobre o mesmo assunto:', relatedRules(rest.join(' '), areas, new Set(names), { search: true }));
+  if (!names.length && !related.length) fail(`nenhuma área casa com isso. Áreas: ${[...areas.keys()].join(', ')}`);
+  const [open] = byName ? specDirs('active') : [];
+  const spec = open && loadSpec('active', open);
+  const about = spec ? [spec.title, spec.text('Pedido'), ...spec.contract.map((item) => item.text)].join('\n') : byName ? '' : rest.join(' ');
+  const written = about ? precedents(about) : [];
+  say(contextPack(names, areas, { about }), ...(related.length ? ['', ...related] : []), ...(written.length ? ['', ...written] : []));
+  return 0;
+};
+
+/** A forma do código, para o subagente. A sessão principal lê o mesmo no CLAUDE.md, antes de desenhar. */
+const CODE_SHAPE = 'No código, a menor mudança, com o que já existe. Entrada que falta ou vem com outro tipo é recusada antes de tudo. Função que não cabe numa tela se divide: conferir, calcular, aplicar.';
+
+/** O que fica sem teste com mais frequência, e que a quebra proposital não alcança. */
+const WEAK_SPOTS = 'Prove também onde a regra costuma quebrar: os dois lados de cada limite, a contagem que atravessa mudança de estado, as operações em outra ordem e toda recusa deixando tudo como estava.';
+
+/** Confere e lacra o contrato que está no main.md; devolve o que dizer a quem escreveu. */
+function acceptContract(spec, areas, flags = {}) {
+  const problems = contractProblems(spec, areas);
+  const plan = planWaves(spec.tasks);
+  const keys = new Set(spec.contract.map((item) => item.key));
+  problems.push(...plan.problems, ...spec.tasks.flatMap((task) => task.keys.filter((key) => !keys.has(key)).map((key) => `T${task.number} cita ${key}, que não está no contrato`)));
+  if (spec.size === 'G' && !spec.text('Desenho')) problems.push('porte G precisa de ## Desenho: módulos, interfaces com assinatura, dados e riscos');
+  if (problems.length) fail(`o contrato ainda não fecha:\n${problems.map((problem) => `  - ${problem}`).join('\n')}\nMande só as linhas corrigidas, com ${TOOL} contrato - <<'FIM'; as outras já estão em ${spec.dir}/main.md`);
+
+  const needsUser = manifest().aprovacao === 'usuario' && !isSmall(spec) && !spec.state('lacre')?.aprovado;
+  const approval = flags.aprovado ? { em: now(), ...checkQuote(flags.aprovado) } : undefined;
+  const change = sealChanges(spec);
+  const result = sealContract(spec, areas, { reason: typeof flags.motivo === 'string' ? flags.motivo : undefined, approval });
+  writeJournal(spec, [
+    ...(change?.changed ?? []).map(({ before, after }) => ({ kind: 'contrato', text: `mudou "${oneLine(before, 300)}" para "${oneLine(after, 300)}". Motivo: ${flags.motivo}` })),
+    ...(change?.added ?? []).map((item) => ({ kind: 'contrato', text: `entrou "${oneLine(contractText(item), 300)}"${typeof flags.motivo === 'string' ? `. Motivo: ${flags.motivo}` : ''}` })),
+    ...(approval ? [{ kind: 'contrato', text: `aprovado pelo usuário: "${approval.citacao}"${approval.conferida ? '' : ' (citação não conferida)'}` }] : []),
+  ]);
+  const by = (action) => spec.contract.filter((item) => item.action === action).length;
+  const forgotten = forgottenRequirements(spec);
+  const assumed = spec.contract.filter((item) => ASSUMED.test(item.text));
+  const others = specsInOtherBranches().flatMap((other) => other.keys.filter(({ key, action }) => keys.has(key) && action !== 'vale').map(({ key }) => `${key} também está em ${other.id}, na branch ${other.branch}`));
+  const lines = [
+    `contrato ${{ novo: 'lacrado', emendado: 'emendado', ampliado: 'ampliado', igual: 'sem mudança' }[result]}: ${ACTIONS.filter(by).map((action) => `${by(action)} ${action}`).join(', ')}. A partir daqui só o usuário reduz.`,
+    ...(assumed.length ? [`suposições suas, para o usuário ver no fim: ${assumed.map((item) => item.key).join(', ')}`] : []),
+    ...(assumed.some(decidesHere) ? [`as que são "vale" viram decisão na área quando a SPEC fechar`] : []),
+    ...others.map((text) => `atenção: ${text}`),
+    ...(forgotten.length ? [`o pedido também numera ${forgotten.join(', ')}, e nenhuma linha os cita: cubra, ou diga em ## Fora por que não entram`] : []),
+    ...(['novo', 'ampliado'].includes(result) ? uncited(spec, areas) : []),
+  ];
+  if (needsUser && !approval) return [...lines, `próximo: mostre o contrato ao usuário e espere. Com o ok dele: ${TOOL} contrato --aprovado "<o que ele respondeu>"`];
+  if (spec.tasks.length) return [...lines, ...waveLines(spec, contractStatus(spec, areas, findProofs(areaNamesOf(areas, spec))), changedFiles(spec)).lines];
+  const cite = `Cada teste cita a chave da regra que prova, no título ou num comentário. ${WEAK_SPOTS}`;
+  const reviewed = spec.state('revisao');
+  const review = reviewed ? null : reviewReason(spec, []);
+  if (review) {
+    return [
+      ...lines,
+      `próximo: escreva o código do contrato inteiro. Com ele de pé, dispare a revisão independente (${review}) em segundo plano e escreva os testes enquanto ela lê:`,
+      `  ${reviewCall()}`,
+      `${cite} Quem relê o código inteiro é o revisor, não você.`,
+      ...closeHint(spec, 'Com testes e relatório prontos, vá direto ao fechar', true),
+    ];
+  }
+  return [...lines, `próximo: escreva os testes e o código do contrato inteiro. ${cite}`, ...closeHint(spec, 'Depois, vá direto ao fechar', Boolean(reviewed?.achados.length))];
+}
+
+/** Quem volta a trabalhar já leu a nota da pausa. */
+const resume = (spec) => spec?.state('pausa') && spec.save('pausa', null);
+
+commands.contrato = async (rest, flags) => {
+  const areas = loadAreas();
+  const input = hideSecrets(await readInput(rest.includes('-')));
+  let spec = activeSpec(flags);
+  resume(spec);
+  if (input) spec = mergeText(spec, input);
+  say(acceptContract(spec, areas, flags));
+  return 0;
+};
+
+commands.tarefa = async (rest, flags) => {
+  const spec = activeSpec(flags);
+  const areas = loadAreas();
+  const number = Number(String(rest[0] ?? '').replace(/^t/i, ''));
+  const task = spec.tasks.find((item) => item.number === number) ?? fail(`tarefa não encontrada: ${rest[0] ?? ''}. Existem: ${spec.tasks.map((item) => `T${item.number}`).join(', ') || 'nenhuma'}`);
+  const mine = spec.contract.filter((item) => task.keys.includes(item.key));
+  const names = unique(mine.filter((item) => item.key.includes('/')).map((item) => splitKey(item.key)[0]));
+  const tests = task.files.filter(isTest);
+  const map = mapFor(spec, task.files);
+  say(
+    `# T${task.number}: ${task.title}`,
+    `Parte de ${spec.id}. Outros agentes trabalham ao mesmo tempo nesta mesma pasta, cada um nos arquivos dele.`,
+    '',
+    `Seus arquivos (só mexa neles): ${task.files.join(', ')}`,
+    '',
+    'Regras que você cumpre e prova:',
+    ...mine.map((item) => `- ${contractText(item)}`),
+    '',
+    ...(spec.text('Desenho') ? ['Desenho combinado (siga as assinaturas à risca; os outros contam com elas):', spec.text('Desenho'), ''] : []),
+    ...(spec.text('Fora') ? ['Fora do escopo:', spec.text('Fora'), ''] : []),
+    ...(map.length ? ['Mapa do código, de quem já o leu para esta SPEC (as linhas podem ter andado):', ...map, ''] : []),
+    contextPack(names, areas, { budget: 7000, about: [task.title, ...mine.map(contractText)].join('\n') }),
+    '',
+    'Como trabalhar:',
+    '- Leia só o código de que precisa, siga o estilo dele e escreva o teste junto. Cada regra acima aparece pela chave no título de um teste ou num comentário dele.',
+    `- ${CODE_SHAPE}`,
+    `- ${WEAK_SPOTS}`,
+    `- Rode seus testes quando tudo estiver escrito: ${TOOL} testar ${tests.join(' ') || '<seus testes>'}`,
+    '- Falhou por causa de um arquivo que não é seu? Outro agente está no meio dele: espere um minuto e repita, sem mexer nele.',
+    '- Não rode a suíte completa, não edite docs/ e não use git add, commit, stash, switch nem restore: quem coordena faz isso.',
+    '- Precisa de algo fora dos seus arquivos? Não mexa: diga na resposta.',
+    '',
+    'Responda em até 8 linhas: o que ficou pronto, o que decidiu que não estava no contrato, o que a próxima pessoa precisa saber e o que faltou.',
+  );
+  return 0;
+};
+
+commands.mapa = async (rest, flags) => {
+  const spec = activeSpec(flags);
+  const names = mapNames(spec);
+  const [name] = rest.filter((word) => word !== '-').map((word) => slugify(word, 6));
+  if (!name) {
+    say(names.length ? names.map((item) => `# ${item} (${mapFile(spec, item)})\n\n${read(mapFile(spec, item)).trim()}\n`) : `nenhum mapa ainda. Para encomendar um a um subagente: ${TOOL} mapa <módulo> --ler <arquivos>`);
+    return 0;
+  }
+  if (rest.includes('-')) {
+    const text = await readInput(true);
+    if (!text) fail(`uso: ${TOOL} mapa ${name} - <<'FIM' ... FIM`);
+    write(mapFile(spec, name), `${text.trim()}\n`);
+    const wrong = wrongReferences(text);
+    say(`mapa guardado: ${mapFile(spec, name)} (${plural(text.trim().split('\n').length, 'linha', 'linhas')})`, ...(wrong.length ? [`não existe no código, confira e grave de novo: ${wrong.slice(0, 12).join(', ')}`] : []));
+    return 0;
+  }
+  if (!flags.ler) {
+    if (!names.includes(name)) fail(`não há mapa "${name}"${names.length ? `; existem: ${names.join(', ')}` : ''}. Para encomendar a um subagente: ${TOOL} mapa ${name} --ler <arquivos>`);
+    say(read(mapFile(spec, name)).trim());
+    return 0;
+  }
+  const files = splitList(flags.ler).map((file) => file.replace(/\\/g, '/'));
+  const missing = files.filter((file) => !exists(file));
+  if (missing.length) fail(`não existe: ${missing.join(', ')}`);
+  const written = precedents(`${spec.title} ${files.map((file) => path.posix.basename(file).replace(/\.\w+$/, '')).join(' ')}`, 3);
+  say(
+    `# Mapa de ${name}, para ${spec.id}: ${spec.title}`,
+    'Você lê o código para quem vai mudá-lo sem ter lido. Não edite nada nem use git. Outros agentes mapeiam outras partes ao mesmo tempo.',
+    '',
+    'Pedido do usuário:',
+    spec.request,
+    '',
+    `Leia: ${files.map((file) => (fs.statSync(at(file)).isFile() ? `${file} (${lineCount(file)} linhas)` : `${file}/`)).join(', ')}.`,
+    'Só esses, e neles só o que o pedido toca: `grep -n` das assinaturas primeiro, depois os trechos. De arquivo fora da lista, diga com `grep` quem usa o quê e onde, sem abrir; se um deles decide o desenho, anote "abrir depois", com arquivo:linha.',
+    'Umas 15 chamadas costumam bastar. Quem vai mudar o código abre o trecho na hora: você aponta, não esgota.',
+    ...(written.length ? ['', ...written] : []),
+    '',
+    'Escreva até umas 80 linhas curtas, tudo com arquivo:linha:',
+    '- onde a mudança entra: a função, o que ela faz ali e o que o pedido muda nela;',
+    '- as assinaturas exatas que a mudança usa ou altera (tipos, campos, variantes, erros), e quem mais depende de cada uma;',
+    '- o que este código garante e não pode deixar de garantir: ordem, retomada depois de queda, limites, mensagens que algum teste confere;',
+    '- os testes que o cobrem, o que cada um prova, e as funções de apoio que montam o cenário;',
+    '- armadilhas, e o que o pedido supõe e o código desmente.',
+    'Trecho de código, só quando o texto exato importa. O que procurou e não achou, diga.',
+    '',
+    'Grave com o comando abaixo. Ele confere as referências sozinho; não as confira uma a uma:',
+    `${TOOL} mapa ${name} - <<'FIM'`,
+    '...',
+    'FIM',
+    'Depois responda em até 5 linhas: onde a mudança entra e o que surpreendeu. O mapa não precisa vir na resposta.',
+  );
+  return 0;
+};
+
+commands.testar = async (rest, flags) => {
+  const given = rest.filter((word) => word !== '-');
+  const config = manifest().comandos;
+  const areas = loadAreas();
+  if (given.length) {
+    const missing = given.filter((file) => !exists(file));
+    if (missing.length) fail(`não existe: ${missing.join(', ')}`);
+    if (!config.arquivo) fail(`falta o comando para rodar só alguns arquivos, em ${MANIFEST}: comandos.arquivo (use {arquivos}, {pastas}, {nomes} ou {cargo})`);
+    const command = testCommand(config.arquivo, given);
+    if (!command) fail(`comandos.arquivo (${config.arquivo}) não sabe rodar ${given.join(', ')}`);
+    const open = specDirs('active').length ? activeSpec(flags) : null;
+    const outcome = await recheck(await runAll([{ name: 'testes', command, isTest: true }]), open, open ? changedFiles(open) : Object.keys(dirtyFiles()));
+    say(outcome.lines);
+    return outcome.ok || outcome.unstable ? 0 : 1;
+  }
+
+  let spec = specDirs('active').length ? activeSpec(flags) : null;
+  if (spec?.contract.length) {
+    const problems = contractProblems(spec, areas);
+    if (problems.length) fail(`o contrato tem problema:\n${problems.map((problem) => `  - ${problem}`).join('\n')}`);
+    sealContract(spec, areas);
+  }
+  const proofs = findProofs(areaNamesOf(areas, spec));
+  const changed = spec ? changedFiles(spec) : Object.keys(dirtyFiles());
+  let outcome;
+  let files = [];
+  if (flags.tudo) {
+    const [suite, deliveries] = await Promise.all([fullSuite({ force: Boolean(flags['de-novo']), spec, changed }), spec ? runDeliveries(spec) : { ok: true, lines: [] }]);
+    outcome = { ok: suite.ok && deliveries.ok, unstable: deliveries.ok && suite.unstable, lines: [...suite.lines, ...deliveries.lines] };
+  } else {
+    files = affectedTests({ spec, areas, proofs, changed });
+    outcome = await runChanged(spec, files, changed);
+  }
+  say(outcome.lines);
+  if (!spec) return outcome.ok ? 0 : 1;
+  const status = contractStatus(spec, areas, proofs);
+  spec = markContract(spec, status);
+  resume(spec);
+  if (status.length) say(`contrato: ${status.filter((item) => item.ok).length} de ${status.length} com prova`, ...staleRules(spec, status, proofs).map((text) => `atenção: ${text}`));
+  if (!outcome.ok) {
+    if (!outcome.unstable) say('próximo: corrija a causa e rode de novo só depois de mudar algo.');
+    return 1;
+  }
+  if (!flags.tudo && status.length && almostProven(status)) say(challengeLines(await challenge(spec, changed, files)));
+  say(nextSteps(spec, status, changed));
+  return 0;
+};
+
+commands.provar = async (rest, flags) => {
+  const spec = activeSpec(flags);
+  const [key, ...words] = rest;
+  const item = spec.contract.find((entry) => entry.key === key) ?? fail(`não está no contrato: ${key ?? ''}`);
+  if (item.check?.kind !== 'manual') fail(`${key} não é conferência manual: ${item.action === 'entrega' ? 'o comando dela prova' : 'a prova é um teste que cite a chave'}`);
+  const evidence = words.join(' ').trim();
+  if (evidence.length < 10) fail(`diga o que você viu: ${TOOL} provar ${key} "<passos e resultado>"`);
+  spec.save('manuais', { ...spec.state('manuais', {}), [key]: { em: now(), evidencia: evidence } });
+  say(`${key}: conferência registrada`);
+  return 0;
+};
+
+const FINDING = /^(?:[-*]|\d+[.)])?\s*\[(bloqueia|importa|menor)\]\s*(.+)$/i;
+
+commands.revisao = async (rest, flags) => {
+  const spec = activeSpec(flags);
+  const areas = loadAreas();
+  const input = await readInput(rest.includes('-'));
+  if (input) {
+    const lines = input.split('\n').map((line) => line.trim()).filter(Boolean);
+    const findings = lines.map((line) => FINDING.exec(line)).filter(Boolean).map(([, level, text], index) => ({ n: index + 1, nivel: level.toLowerCase(), texto: text, resposta: null }));
+    if (!findings.length && !/nenhum/i.test(input)) fail('formato: uma linha por achado, "[bloqueia|importa|menor] arquivo:linha: o que acontece e quando", ou "nenhum achado"');
+    spec.save('revisao', { em: now(), arvore: codeTree(), achados: findings });
+    say(findings.length ? `registrados: ${plural(findings.length, 'achado', 'achados')}` : 'registrado: nenhum achado');
+    return 0;
+  }
+  const changed = changedFiles(spec);
+  const inContract = new Set(spec.contract.map((item) => item.key));
+  const touched = [...areas.values()].filter((area) => area.name === COMMON_AREA || spec.areas.includes(area.name) || changed.some(matcher(area.files)));
+  const standing = touched.flatMap((area) => [...area.rules].filter(([slug]) => !inContract.has(`${area.name}/${slug}`)).map(([slug, rule]) => `- ${area.name}/${slug}: ${oneLine(rule.text, 200)}`));
+  say(
+    `# Revisão de ${spec.id}: ${spec.title}`,
+    'Você não escreveu este código. Procure onde ele falha de verdade; não edite nada.',
+    '',
+    'Pedido do usuário:',
+    spec.request,
+    '',
+    'Contrato:',
+    ...spec.contract.map((item) => `- ${contractText(item)}`),
+    '',
+    ...(spec.text('Fora') ? ['Fora do escopo:', spec.text('Fora'), ''] : []),
+    ...(spec.text('Desenho') ? ['Desenho:', spec.text('Desenho'), ''] : []),
+    ...(standing.length ? ['Regras que já valiam nas áreas tocadas e continuam valendo:', ...standing, ''] : []),
+    `Arquivos (${changed.length}): ${changed.join(', ')}`,
+    `Diff: git diff ${baseCommit(spec).slice(0, 12)} -- ${changed.length > 25 ? '<arquivos>' : changed.map(quoteArg).join(' ')}   (arquivo ainda não versionado: leia inteiro)`,
+    '',
+    'Confira, nesta ordem:',
+    '1. Pedido × contrato × código: algo pedido que ficou de fora, feito pela metade, contrário ao pedido, ou feito sem ninguém pedir?',
+    '2. Cada regra: o código a cumpre nos limites (zero, vazio, malformado, repetido, último instante, ordem trocada, falha no meio)?',
+    '3. Regras que já valiam: alguma foi quebrada, ou reimplementada em vez de reusada?',
+    '4. O que se paga caro depois: dado corrompido, dinheiro errado, corrida, vazamento, erro engolido, segurança, custo que cresce com o histórico (laço dentro de laço, livro inteiro relido a cada item).',
+    'O que bloqueia ou importa, confirme lendo o código ou rodando um caso curto num script fora do repositório. O que é menor, aponte sem medir. Só registre o que tem cenário concreto de falha; gosto pessoal não entra.',
+    'Quem escreveu está esperando: leia tudo uma vez, confirme o que pesa e registre. Não monte um segundo sistema para comparar nem rode testes em massa; a suíte e a força dos testes já são conferidas por fora.',
+    ...(contractStatus(spec, areas, findProofs(areaNamesOf(areas, spec))).every((item) => item.ok) ? [] : ['Os testes estão sendo escritos enquanto você lê: teste que falta não é achado.']),
+    '',
+    'Registre com:',
+    `${TOOL} revisao - <<'FIM'`,
+    '[bloqueia] src/a.js:10: com X, acontece Y; o contrato pede Z',
+    '[importa] ...',
+    '[menor] ...',
+    'FIM',
+    'Sem achados, registre "nenhum achado". Depois responda só com a mesma lista.',
+  );
+  return 0;
+};
+
+// ───────────────────────────────────────────── fechamento
+
+/** Tira do texto do fechamento as respostas aos achados; o resto é memória. */
+function mergeClosing(spec, input) {
+  const answers = [];
+  const rest = [];
+  for (const line of input.split('\n')) {
+    const match = /^\s*(?:-\s*)?achado (\d+):\s*(.+)$/i.exec(line);
+    if (match) answers.push([Number(match[1]), match[2].trim()]);
+    else rest.push(line);
+  }
+  const review = spec.state('revisao');
+  if (answers.length) {
+    if (!review) fail('não há revisão registrada para responder');
+    for (const [number, text] of answers) {
+      const finding = review.achados.find(({ n }) => n === number) ?? fail(`não existe o achado ${number}`);
+      finding.resposta = text;
+    }
+    spec.save('revisao', review);
+  }
+  const text = rest.join('\n').trim();
+  if (!text) return spec;
+  const loose = splitSections(text);
+  const memory = [...loose[0].lines, ...loose.slice(1).flatMap(({ lines }) => lines)].filter((line) => line.trim());
+  // Memória com a mesma chave substitui a anterior: corrigir um fechamento recusado não duplica linhas.
+  const keyOf = (line) => {
+    const parsed = parseMemoryLine(line);
+    return parsed ? `${parsed.area}|${parsed.kind}|${parsed.slug ?? slugify(parsed.text)}` : line;
+  };
+  const merged = new Map([...spec.memory.filter(parseMemoryLine), ...memory].map((line) => [keyOf(line), line]));
+  return saveSections(spec, { Memória: [...merged.values()].join('\n') });
+}
+
+const filesUnder = (dir) => fs.readdirSync(at(dir), { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? filesUnder(`${dir}/${entry.name}`) : [`${dir}/${entry.name}`]));
+/** O que mais há na pasta da SPEC (mapa, pesquisa, PRD, captura de tela), byte por byte. Só o estado da ferramenta fica para trás. */
+const attachments = (spec, target) => filesUnder(spec.dir).map((file) => file.slice(spec.dir.length + 1)).filter((name) => name !== 'main.md' && !name.startsWith('.estado/')).map((name) => [`${target}/${name}`, fs.readFileSync(at(spec.dir, name))]);
+
+/** Grava tudo ou nada: se algo falhar no meio, os arquivos voltam a ser o que eram. */
+/**
+ * Link em linha, como referência ou em HTML. O primeiro grupo é código, onde nada muda; o segundo par, o destino que aceita espaço.
+ * Sem \s: no texto lido byte a byte, metade de um "à" passaria por espaço.
+ */
+const LINK = /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|(\]\(<|^ {0,3}\[[^\]]+\]:[ \t]+<|\b(?:href|src)=")([^"#?:<>]+)(?=["#?:>])|(\]\(|^ {0,3}\[[^\]]+\]:[ \t]+)([^)#?:<> \t\r]+)(?=[)#?: \t\r]|$)/g;
+/**
+ * SPEC encerrada muda de pasta, e os links dos outros documentos vão atrás, inclusive os que levavam à demanda de que ela nasceu.
+ * Ao abrir ninguém mexe neles: na principal o rascunho continua lá, e duas SPECs em paralelo acertando linhas vizinhas do mesmo
+ * roteiro dariam conflito no merge. `move`: a pasta que está mudando agora.
+ * `writes`: o que já vai ser gravado, para acertar o link no texto novo. `busy`: rascunhos do usuário, que ficam como estão.
+ * `only`: não mexe em link de outra SPEC.
+ */
+function movedLinks({ move = null, writes = new Map(), busy = new Set(), only = false } = {}) {
+  const moving = move && { id: path.posix.basename(move.from), dir: move.to };
+  // Nome repetido: vale a SPEC mais nova.
+  const closed = ['archive', 'discard'].flatMap((phase) => specDirs(phase).map((id) => ({ id, dir: `docs/${phase}/${id}` })));
+  const homes = [...(moving ? [moving] : []), ...closed.sort((a, b) => (a.id < b.id ? 1 : -1))];
+  const nameOf = (id) => id.slice(shortId(id).length + 1);
+  const stored = (id) => readJson(`docs/active/${id}/.estado/abertura.json`, {}).guardada;
+  const open = specDirs('active').filter((id) => id !== moving?.id).map((id) => ({ id, from: stored(id) }));
+  const origin = moving && stored(moving.id);
+  const homeOfDemand = (slug) => {
+    if (moving && (origin === slug || nameOf(moving.id) === slug)) return moving;
+    // Demanda de SPEC ainda aberta: o link espera ela fechar.
+    if (open.some(({ id, from }) => from === slug || bornFrom(id, slug))) return null;
+    return homes.find(({ id }) => nameOf(id) === slug) ?? homes.find(({ id }) => bornFrom(id, slug));
+  };
+  // O texto é lido byte a byte e o link pode vir codificado: o nome no disco é um destes.
+  const there = (file) => [file, Buffer.from(file, 'latin1').toString('utf8')].some((name) => {
+    try {
+      return exists(name) || exists(decodeURIComponent(name));
+    } catch {
+      return false;
+    }
+  });
+  const findHome = (target) => {
+    if (move && `${target}/`.startsWith(`${move.from}/`)) return `${move.to}${target.slice(move.from.length)}`;
+    const slug = /^docs\/future\/([\w-]+)\.md$/.exec(target)?.[1];
+    const [, id, rest = ''] = /^docs\/(?:active|archive|discard)\/(SPEC-\d{8}-\d{4}-[\w-]+)(\/.*)?$/.exec(target) ?? [];
+    if ((!slug && !id) || there(target)) return null;
+    const home = slug ? homeOfDemand(slug) : homes.find((spec) => spec.id === id);
+    if (!home || (only && home !== moving)) return null;
+    const found = `${home.dir}${slug ? '/main.md' : rest}`;
+    return home === moving || there(found) ? found : null;
+  };
+  const seen = new Map();
+  const homeOf = (target) => {
+    if (!seen.has(target)) seen.set(target, findHome(target));
+    return seen.get(target);
+  };
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(at(dir), { withFileTypes: true })) {
+      const file = dir === '.' ? entry.name : `${dir}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (dir === '.' ? file === 'docs' : !/^(?:\.|node_modules$)/.test(entry.name) && !['docs/archive', 'docs/discard', 'docs/active'].includes(file)) walk(file);
+      } else if (entry.isFile() && file.endsWith('.md')) files.push(file);
+    }
+  };
+  walk('.');
+  const fresh = [...writes.keys()].filter((file) => file.endsWith('.md') && !files.includes(file) && !/^docs\/(?:archive|discard|active)\//.test(file));
+  const changed = new Map();
+  const left = [];
+  for (const file of [...files, ...fresh]) {
+    const written = writes.get(file);
+    if (written !== undefined && typeof written !== 'string') continue;
+    // Byte a byte: acento em outra codificação, BOM e fim de linha ficam como o arquivo os tinha.
+    const text = written ?? fs.readFileSync(at(file), 'latin1');
+    if (!/\.md|SPEC-\d/.test(text)) continue;
+    const from = path.posix.dirname(file);
+    const inCode = fenceReader();
+    const next = text.split('\n').map((line) => {
+      if (inCode(line)) return line;
+      return line.replace(LINK, (whole, code, wideOpen, wide, narrowOpen, narrow) => {
+        if (code) return whole;
+        const link = wide ?? narrow;
+        const rooted = link.startsWith('/');
+        const home = homeOf(path.posix.normalize(rooted ? link.slice(1) : path.posix.join(from, link)));
+        return home ? `${wideOpen ?? narrowOpen}${rooted ? '/' : ''}${path.posix.relative(rooted ? '' : from, home)}${link.endsWith('/') ? '/' : ''}` : whole;
+      });
+    }).join('\n');
+    if (next === text) continue;
+    if (written === undefined && (busy.has(file) || !canWrite(file))) left.push(file);
+    else changed.set(file, written === undefined ? Buffer.from(next, 'latin1') : next);
+  }
+  return { changed, left };
+}
+/**
+ * Diz, linha a linha, se ela está num bloco de código, com cerca ou só recuado. A cerca fecha com o mesmo sinal, do mesmo tamanho ou
+ * maior, sem nada depois e sem recuo de quem está dentro dela, ou junto com a citação em que foi aberta. Recuo de quatro espaços só é
+ * código fora de lista e depois de linha vazia.
+ */
+function fenceReader() {
+  let open = null;
+  let list = false;
+  let blank = true;
+  let block = false;
+  const quotes = (text) => text.split('>').length - 1;
+  return (raw) => {
+    const line = raw.replace(/\t/g, '    ').trimEnd();
+    if (open && quotes(/^[\s>]*/.exec(line)[0]) < open.quotes) open = null;
+    const [, before, mark, rest] = /^([\s>]*(?:(?:[-*+]|\d{1,9}[.)])\s+)*)(`{3,}|~{3,})([^]*)$/.exec(line) ?? [];
+    if (open) {
+      if (mark && !rest && !/[^\s>]/.test(before) && mark[0] === open.mark[0] && mark.length >= open.mark.length && before.length < open.column + 4) open = null;
+      return true;
+    }
+    if (!line) {
+      blank = true;
+      return block;
+    }
+    const width = line.search(/\S/);
+    if (/^\s*(?:[-*+]|\d{1,9}[.)])\s/.test(line) && (width < 4 || list)) list = true;
+    else if (width < 2 && (blank || line.startsWith('#'))) list = false;
+    block = width >= 4 && !list && (blank || block);
+    blank = false;
+    if (!block && mark && !(mark[0] === '`' && rest.includes('`'))) open = { mark, column: before.length, quotes: quotes(before) };
+    return block || open !== null;
+  };
+}
+function canWrite(file) {
+  try {
+    fs.accessSync(at(file), fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+/** Documentos com mudança que o usuário ainda não commitou: um commit da SPEC não pode levá-los junto. */
+const draftDocs = (own = []) => new Set([...gitList(['diff', '--name-only', '--no-renames', '--relative', headCommit() || EMPTY_TREE]), ...untracked()].filter((file) => file.endsWith('.md') && !own.includes(file)));
+const leftLinks = (files) => (files.length ? [`link para a SPEC que mudou de pasta ficou como estava, porque o arquivo tem mudança sua ou está protegido: ${files.join(', ')}. Depois: ${TOOL} lint --corrigir`] : []);
+
+function transaction(writes, removals, action) {
+  const backup = new Map();
+  const keep = (file) => backup.set(file, exists(file) ? fs.readFileSync(at(file)) : null);
+  const gone = removals.flatMap((name) => (!exists(name) ? [] : fs.statSync(at(name)).isDirectory() ? filesUnder(name) : [name]));
+  [...writes.keys(), ...gone].forEach(keep);
+  try {
+    for (const [file, content] of writes) write(file, content);
+    for (const dir of removals) retry(() => fs.rmSync(at(dir), { recursive: true, force: true }));
+    return action?.();
+  } catch (error) {
+    for (const [file, content] of backup) {
+      if (content === null) {
+        fs.rmSync(at(file), { force: true });
+        for (let dir = path.dirname(at(file)); dir !== at('docs') && fs.existsSync(dir) && !fs.readdirSync(dir).length; dir = path.dirname(dir)) fs.rmdirSync(dir);
+      } else {
+        fs.mkdirSync(path.dirname(at(file)), { recursive: true });
+        fs.writeFileSync(at(file), content);
+      }
+    }
+    throw error;
+  }
+}
+
+const TRAILER = /^[a-z][\w-]*: \S/i;
+const KNOWN_TRAILER = /^(?:[a-z]+-[\w-]+|spec|refs?|fixes|closes): /i;
+/** Mensagem com a linha da SPEC. O git só lê como rodapé o último parágrafo: se a mensagem já traz um, a linha entra nele, senão a coautoria se perde. */
+export function commitMessage(text, id) {
+  const parts = text.replace(/\r\n/g, '\n').trim().split(/\n\s*\n/);
+  const last = parts.at(-1).split('\n');
+  const hasTrailers = parts.length > 1 && last.every((line) => TRAILER.test(line)) && last.some((line) => KNOWN_TRAILER.test(line));
+  const trailers = unique([`Spec: ${id}`, ...(hasTrailers ? last : []), ...manifest().commit_rodape]);
+  return `${[...(hasTrailers ? parts.slice(0, -1) : parts), trailers.join('\n')].join('\n\n')}\n`;
+}
+
+/** Commita exatamente estes caminhos, sem levar junto o que o usuário deixou preparado. */
+function commitPaths(paths, message) {
+  const head = headCommit() || EMPTY_TREE;
+  const chunks = inBatches(paths.map((file) => `:(literal)${file}`));
+  const files = unique(chunks.flatMap((chunk) => [...gitList(['diff', '--name-only', '--no-renames', '--relative', head, '--', ...chunk]), ...gitList(['ls-files', '--others', '--exclude-standard', '--', ...chunk])]));
+  if (!files.length) return null;
+  const list = files.map((file) => `:(literal)${file}`).join('\0');
+  git(['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: list });
+  const messageFile = privateFile('mensagem.txt');
+  fs.mkdirSync(path.dirname(messageFile), { recursive: true });
+  fs.writeFileSync(messageFile, message);
+  const result = git(['commit', '-q', '--only', '-F', messageFile, '--pathspec-from-file=-', '--pathspec-file-nul'], { input: list, soft: true });
+  if (!result.ok) {
+    git(['reset', '-q', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: list, soft: true });
+    fail(`o commit foi recusado, e o fechamento foi desfeito:\n${(result.err || result.out).trim()}`);
+  }
+  forget();
+  return gitText(['rev-parse', '--short', 'HEAD']);
+}
+
+/** Regras antigas que os testes desta SPEC exercitam: quem escreveu citou a chave, sem precisar de linha no contrato. */
+function alsoProven(spec, areas, proofs, changed) {
+  const inContract = new Set(spec.contract.map((item) => item.key));
+  const others = [...proofs].filter(([key]) => !inContract.has(key) && findRule(areas, key));
+  if (!others.length) return [];
+  const added = new Map([...diffLines(spec, changed)].map(([file, diff]) => [file, new Set(diff.added.map(({ line }) => line))]));
+  return others.filter(([, places]) => places.some(({ file, line }) => added.get(file)?.has(line))).map(([key]) => key).sort();
+}
+
+function closingSection(spec, { status, evidence, explain, reason, plan, assumed, honored }) {
+  const seal = spec.state('lacre', { emendas: [], reducoes: [] });
+  const review = spec.state('revisao');
+  const manual = Object.entries(spec.state('manuais', {}));
+  const changes = seal.emendas.filter(({ antes }) => antes);
+  const lines = [
+    `${now()} · branch ${spec.branch} · base ${baseCommit(spec).slice(0, 10)}`,
+    '',
+    `- Contrato: ${status.length} de ${status.length} com prova`,
+    ...(honored.length ? [`- Regras que já valiam e ganharam teste: ${honored.join(', ')}`] : []),
+    `- Suíte completa: ${evidence.testes === null ? 'passou' : plural(evidence.testes, 'teste', 'testes')} em ${seconds(evidence.ms)} (\`${evidence.comando}\`)`,
+    `- Memória: ${[...plan.counts].map(([area, items]) => `${area} (${items.join(', ')})`).join('; ') || 'nada a registrar'}`,
+  ];
+  const shaky = spec.state('instaveis', []);
+  if (shaky.length) lines.push(`- Testes instáveis, de antes desta SPEC: ${shaky.join(', ')} (falharam junto com os outros e passaram sozinhos)${evidence.motivo ? `. ${evidence.motivo}` : ''}`);
+  const challenged = spec.state('desafio');
+  const breaks = (challenged?.percebidas.length ?? 0) + (challenged?.passaram.length ?? 0);
+  if (breaks) lines.push(`- Desafio: ${challenged.percebidas.length} de ${breaks} quebras de propósito percebidas pelos testes`);
+  if (review) lines.push(`- Revisão: ${review.achados.length ? plural(review.achados.length, 'achado', 'achados') : 'nenhum achado'}`, ...review.achados.map((finding) => `  - [${finding.nivel}] ${finding.texto}${finding.resposta ? ` → ${finding.resposta}` : ''}`));
+  lines.push(...manual.map(([key, { evidencia }]) => `- Conferido à mão, ${key}: ${evidencia}`));
+  if (assumed.length) lines.push(`- Decidido sem o usuário: ${assumed.map((item) => item.key).join(', ')}`);
+  lines.push(...changes.map((item) => `- Contrato emendado, ${item.chave}: ${item.motivo} (era: "${oneLine(item.antes, 120)}")`));
+  lines.push(...seal.reducoes.map((item) => `- ${item.desistiu ? 'Dispensado' : 'Adiado'} pelo usuário, ${item.chave}: "${item.citacao}"${item.conferida ? '' : ' (citação não conferida)'}`));
+  if (explain.length) lines.push(`- Exceções aceitas (${reason}):`, ...explain.map((text) => `  - ${text}`));
+  return lines.join('\n');
+}
+
+commands.fechar = async (rest, flags) => {
+  const input = hideSecrets(await readInput(rest.includes('-')));
+  let spec = activeSpec(flags);
+  if (input) spec = mergeClosing(spec, input);
+  if (typeof flags.mensagem === 'string') spec.save('mensagem', hideSecrets(flags.mensagem));
+  const areas = loadAreas();
+  const changed = changedFiles(spec);
+  const reason = typeof flags.motivo === 'string' ? flags.motivo : null;
+
+  // A última suíte só falhou em teste instável de antes, e quem fecha responde por isso: vale como passada, neste mesmo código.
+  const shaky = spec.state('suite-instavel');
+  if (typeof flags.instavel === 'string' && shaky?.chave === suiteKey(codeTree())) rememberSuite(shaky.chave, { ...shaky.evidencia, motivo: flags.instavel });
+
+  // Primeiro o que é barato conferir; nada é gravado enquanto houver pendência.
+  const code = [];
+  const docs = [];
+  if (onProtected()) code.push(`você está em ${currentBranch()}; a SPEC se fecha na branch dela (${spec.branch})`);
+  const contract = contractProblems(spec, areas);
+  code.push(...contract);
+  if (!contract.length) sealContract(spec, areas);
+  const deliveries = contract.length ? { ok: true, lines: [] } : await runDeliveries(spec);
+  if (!deliveries.ok) code.push(...deliveries.lines);
+  const proofs = findProofs(areaNamesOf(areas, spec));
+  const status = contractStatus(spec, areas, proofs);
+  if (!contract.length) code.push(...status.filter((item) => !item.ok).map((item) => `${item.key}: ${item.missing}`));
+  const { blocking, explain } = inspectDiff(spec, changed);
+  code.push(...blocking);
+  if (!contract.length) explain.push(...staleRules(spec, status, proofs));
+  if (explain.length && !reason) code.push(...explain.map((text) => `${text}. Acerte, ou feche com --motivo "<por que é correto>"`));
+  const review = spec.state('revisao');
+  const why = review ? null : reviewReason(spec, changed);
+  if (why) code.push(`falta a revisão independente (${why}): ${reviewCall()}`);
+  code.push(...(review?.achados ?? []).filter((finding) => !finding.resposta && finding.nivel !== 'menor').map((finding) => `achado ${finding.n} sem resposta: [${finding.nivel}] ${finding.texto}`));
+  code.push(...baseConflicts(spec));
+
+  const plan = contract.length ? { problems: [], notes: [], texts: new Map(), counts: new Map() } : planMemory(spec, areas, changed);
+  docs.push(...plan.problems, ...forgottenRequirements(spec).map((id) => `${id} está no pedido, e nenhuma linha o cita: cubra, ou diga em ## Fora por que não entra`));
+  docs.push(...secretsInDocs([[`${spec.dir}/main.md`, read(`${spec.dir}/main.md`)], ...attachments(spec, spec.dir), ...[...plan.texts].map(([name, text]) => [areaFile(name), text])]));
+  if (!isSmall(spec) && !spec.memory.length && !flags['sem-memoria']) docs.push('nada foi registrado para a próxima pessoa. Conte decisões, armadilhas e caminhos rejeitados (- area decisão: ...), ou confirme que não há com --sem-memoria');
+
+  // Uma tentativa conta tudo o que falta: primeiro os testes do que mudou, depois as quebras, e a suíte inteira só com o resto em ordem.
+  const files = affectedTests({ spec, areas, proofs, changed });
+  const near = affectedTests({ spec, areas, proofs, changed, near: true });
+  const partial = contract.length || onProtected() ? { ok: true, lines: [] } : await runChanged(spec, files, changed, { near });
+  // Quebra que ninguém percebeu volta uma vez para quem escreveu; se ela não importa, fechar de novo passa.
+  const ready = partial.ok && !contract.length && !blocking.length && !why && !onProtected() && almostProven(status);
+  const challenged = ready ? await challenge(spec, changed, files) : null;
+  const misses = freshMisses(challenged).length > 0;
+  // Com o código pronto, a suíte já roda: se só faltar texto, a próxima tentativa não a repete.
+  const suite = !partial.ok ? partial : code.length || misses ? { ok: true, lines: partial.lines } : await fullSuite({ spec, changed });
+  if (code.length || docs.length || misses || !suite.ok) {
+    const pending = [...code, ...docs].map((text) => `  - ${text}`);
+    say(
+      ...suite.lines,
+      ...(misses ? challengeLines(challenged) : []),
+      ...(pending.length ? ['não dá para fechar ainda:', ...pending] : []),
+      `nada foi gravado na memória das áreas. ${misses && !pending.length && suite.ok ? 'Escreva os testes que faltam, ou repita o fechar se nenhuma dessas quebras importa.' : suite.unstable && !pending.length ? '' : 'Resolva tudo e chame de novo.'}`.trim(),
+      ...(input || typeof flags.mensagem === 'string' ? [`A mensagem e as linhas de memória já estão guardadas na SPEC: da próxima vez, basta ${TOOL} fechar`] : []),
+    );
+    return 1;
+  }
+
+  const assumed = spec.contract.filter((item) => ASSUMED.test(item.text));
+  const { reducoes, emendas } = spec.state('lacre');
+  const unsteady = spec.state('instaveis', []);
+  const closed = markContract(spec, status);
+  const sections = closed.sections.filter(({ title, lines }) => title === null || lines.join('').trim());
+  sections.push({ title: 'Fechamento', lines: closingSection(closed, { status, evidence: suite.evidence, explain, reason, plan, assumed, honored: alsoProven(spec, areas, proofs, changed) }).split('\n') });
+  const archive = `docs/archive/${spec.id}`;
+  const writes = new Map([[`${archive}/main.md`, joinSections(sections)], ...[...plan.texts].map(([name, text]) => [areaFile(name), text]), ['docs/INDEX.md', plan.index]]);
+  for (const [file, content] of attachments(spec, archive)) writes.set(file, content);
+  // O que a própria SPEC mudou vai no commit dela: não é rascunho.
+  const links = movedLinks({ move: { from: spec.dir, to: archive }, writes, busy: draftDocs([...changed, ...spec.areas.map(areaFile)]) });
+  for (const [file, text] of links.changed) writes.set(file, text);
+
+  const config = manifest();
+  const automatic = config.commit === 'automatico' && !flags['sem-commit'];
+  const message = commitMessage(spec.state('mensagem') ?? spec.title, spec.id);
+  const claim = claimFile(spec.id);
+  const commit = transaction(writes, [spec.dir, claim], () => (automatic ? commitPaths([...changed, ...writes.keys(), ...spec.areas.map(areaFile), spec.dir, 'docs/future', claim], message) : null));
+
+  const leftovers = commit ? unique([...gitList(['diff', '--name-only', '--no-renames', '--relative', 'HEAD']), ...untracked()]) : [];
+  say(
+    ...suite.lines,
+    `fechada: ${spec.id} → ${archive}/main.md`,
+    `memória atualizada: ${[...plan.counts].map(([area, items]) => `${area} (${items.join(', ')})`).join('; ') || 'sem mudança'}`,
+    ...plan.notes,
+    ...leftLinks(links.left),
+    ...(commit ? [`commit ${commit} na branch ${currentBranch()}, com código, memória e arquivo da SPEC; ${leftovers.length ? `fora dele: ${leftovers.slice(0, 6).join(', ')}` : 'a pasta ficou limpa'}. Já está tudo conferido: não precisa reabrir os arquivos`] : [`nada foi commitado${automatic ? '' : ' (commit manual): inclua o código e docs/ no mesmo commit, com a linha "Spec: ' + spec.id + '"'}`]),
+    '',
+    'conte ao usuário:',
+    `- o que passou a valer (${plural(status.length, 'linha', 'linhas')} do contrato, todas com prova)`,
+    ...assumed.map((item) => `- decidido sem ele, ${item.key}: ${settled(item.text)}`),
+    ...emendas.filter(({ antes }) => antes).map((item) => `- mudou no meio, ${item.chave}: era "${oneLine(item.antes, 160)}", ficou "${oneLine(item.depois, 160)}" (${item.motivo})`),
+    ...reducoes.map((item) => `- ${item.desistiu ? 'saiu de vez' : 'ficou para depois'}, a pedido dele: ${item.chave}`),
+    ...explain.map((text) => `- exceção aceita: ${text}`),
+    ...unsteady.map((name) => `- teste instável do projeto, que vale consertar à parte: ${name}`),
+    `e pergunte o destino da branch: merge em ${spec.base}, pull request ou deixar como está. Não faça merge nem push sem o ok.`,
+  );
+  return 0;
+};
+
+commands.adiar = async (rest, flags) => {
+  const spec = activeSpec(flags);
+  const item = spec.contract.find((entry) => entry.key === rest[0]) ?? fail(`não está no contrato: ${rest[0] ?? ''}`);
+  if (spec.contract.length === 1) fail('é a única linha do contrato: para desistir de tudo, use descartar');
+  const quote = checkQuote(flags.cita);
+  const areas = loadAreas();
+  if (!spec.state('lacre')) sealContract(spec, areas);
+  const seal = spec.state('lacre');
+  const section = spec.sections.find(({ title }) => title && plain(title) === 'contrato');
+  const kept = section.lines.filter((line) => /^\s/.test(line) || parseContractLine(line)?.key !== item.key);
+  saveSections(spec, { Contrato: kept.join('\n') });
+  spec.save('lacre', { ...seal, linhas: seal.linhas.filter((line) => line.key !== item.key), reducoes: [...seal.reducoes, { em: now(), chave: item.key, texto: contractText(item), ...quote, ...(flags['de-vez'] ? { desistiu: true } : {}) }] });
+  writeJournal(spec, [{ kind: 'contrato', text: `${flags['de-vez'] ? 'saiu de vez' : 'ficou para depois'} "${oneLine(contractText(item), 300)}". Usuário: "${quote.citacao}"` }]);
+  if (flags['de-vez']) return say(`saiu do contrato: ${item.key}. Nada foi guardado para depois`);
+  const slug = slugify(item.key.replace(/\//g, ' '), 8);
+  const file = `docs/future/${slug}.md`;
+  write(file, keepFormer(`${contractText(item)}\n\nAdiado na ${spec.id}, em ${now()}. Usuário: "${quote.citacao}"\n`, read(file)));
+  say(`adiado: ${item.key} → docs/future/${slug}.md${quote.conferida ? '' : '\na citação não pôde ser conferida (hook de pedidos inativo): mostre ao usuário no fechamento'}`);
+  return 0;
+};
+
+/** Campos de uma demanda guardada, que ao abrir vão para o cabeçalho da SPEC; o resto do arquivo é o pedido. */
+const FUTURE_FIELDS = /^(?:\*\*(?:Ordem|Depende de):\*\*|Id na versão antiga:).*\n?/gm;
+
+/** O id que a demanda tinha antes da v5: é por ele que commits, provas e outras SPECs a citam. SPEC aberta por um kit mais velho o tem no pedido, depois de "> ". */
+const FORMER = /^(?:> )?(Id na versão antiga: (SPEC-\d{8}-\d{4}[\w-]*).*)$/m;
+export const formerId = (text) => FORMER.exec(text)?.[2] ?? null;
+/** Quem grava por cima de uma demanda, ou devolve a SPEC que nasceu dela, não perde essa linha. */
+function keepFormer(text, ...sources) {
+  const line = [text, ...sources].map((source) => FORMER.exec(source)?.[1]).find(Boolean);
+  return !line || text.split('\n').includes(line) ? text : `${text.trimEnd()}\n\n${line}\n`;
+}
+
+/** Se a SPEC nasceu desta demanda. A migração tira do nome as palavras vazias do id: "SPEC-…-ideia-para-a-entrega" virou ideia-entrega. */
+export function bornFrom(id, slug) {
+  const own = id.slice(shortId(id).length + 1);
+  return own === slug || [5, 6, 7, 8].some((words) => slugify(own, words) === slug);
+}
+
+commands.guardar = async (rest, flags) => {
+  const slug = slugify(rest.filter((word) => word !== '-').join(' '), 8);
+  const input = hideSecrets(await readInput(rest.includes('-')));
+  if (!rest.length || !input) fail(`uso: ${TOOL} guardar <slug> [--depende outro-slug] [--ordem 1] - <<'FIM' ... FIM`);
+  const depends = splitList(flags.depende);
+  const fields = [...(flags.ordem ? [`**Ordem:** ${flags.ordem}`] : []), ...(depends.length ? [`**Depende de:** ${depends.join(', ')}`] : [])];
+  const file = `docs/future/${slug}.md`;
+  const open = specDirs('active').filter((id) => bornFrom(id, slug)).map((id) => loadSpec('active', id));
+  const former = open.map((spec) => (spec.state('abertura')?.id_antigo ? `Id na versão antiga: ${spec.id}` : read(`${spec.dir}/main.md`)));
+  write(file, keepFormer(`${fields.length ? `${fields.join('\n')}\n\n` : ''}${input}\n`, read(file), ...former));
+  say(`guardado: docs/future/${slug}.md. Para começar: ${TOOL} abrir ${slug}`);
+  return 0;
+};
+
+const futureNames = () => (exists('docs/future') ? fs.readdirSync(at('docs/future')).filter((name) => name.endsWith('.md')).map((name) => name.slice(0, -3)).sort() : []);
+
+/** Demandas guardadas, com o que falta para cada uma poder começar. */
+function futureList() {
+  const names = futureNames();
+  const claimed = claims().map(({ id }) => id);
+  // Com aviso, a demanda fica aqui até o merge, mas já não está livre para começar.
+  const free = names.filter((name) => !claimed.some((id) => id.slice(19) === name || read(`docs/future/${name}.md`).includes(`Id na versão antiga: ${id}`)));
+  const open = [...specDirs('active'), ...claimed, ...names.map((name) => formerId(read(`docs/future/${name}.md`)))].filter(Boolean);
+  const list = free.map((name) => {
+    const text = read(`docs/future/${name}.md`);
+    const depends = dependencies(text).filter((other) => names.includes(other) || open.some((id) => id === other || shortId(id) === other || bornFrom(id, other)));
+    return { name, depends, order: Number(/^\*\*Ordem:\*\*\s*(\d+)/m.exec(text)?.[1] ?? Infinity), summary: oneLine(text.replace(FUTURE_FIELDS, '').replace(/^#+\s*/gm, ''), 110) };
+  });
+  return list.sort((a, b) => a.depends.length - b.depends.length || a.order - b.order || a.name.localeCompare(b.name));
+}
+
+const REFERENCE = new RegExp(`^(?:${SLUG}|SPEC-\\d{8}-\\d{4}[\\w-]*)$`);
+/** O que as linhas "Depende de" citam por nome ou por id, direto ou num link. O resto é prosa: observação, chamado, "nenhuma". */
+function dependencies(text) {
+  const named = (link) => /SPEC-\d{8}-\d{4}[\w-]*/.exec(link)?.[0] ?? /^(?:\.\/|(?:\.\.\/)*(?:docs\/)?future\/)?([\w-]+)\.md(?:#.*)?$/.exec(link)?.[1] ?? '';
+  return [...text.matchAll(/^\*\*Depende de:\*\*[ \t]*(.*)$/gm)]
+    .flatMap(([, value]) => splitList(value.replace(/\[[^\]]*\]\(([^)]*)\)/g, (_, link) => named(link)).replace(/\([^()]*\)/g, '')))
+    .filter((name) => REFERENCE.test(name) && !/^(?:nada|nenhuma?)$/.test(name));
+}
+
+/** Dependência que ninguém acha: demanda que mudou de nome, id digitado errado. */
+function lostDependencies() {
+  const names = futureNames();
+  const stored = names.map((name) => [`docs/future/${name}.md`, read(`docs/future/${name}.md`)]);
+  const specs = ['active', 'archive', 'discard'].flatMap((phase) => specDirs(phase).map((id) => ({ id, phase, file: `docs/${phase}/${id}/main.md` })));
+  const open = specs.filter(({ phase }) => phase === 'active').map(({ file }) => [file, splitSections(read(file))[0].lines.join('\n')]);
+  const cited = [...stored, ...open].flatMap(([file, text]) => dependencies(text).map((name) => ({ file, name })));
+  if (!cited.length) return [];
+  const ids = specs.map(({ id }) => id);
+  const everyId = [...ids, ...[...stored.map(([, text]) => text), ...specs.map(({ file }) => read(file))].map(formerId).filter(Boolean)];
+  const known = (name) => names.includes(name) || everyId.some((id) => id === name || shortId(id) === name) || ids.some((id) => bornFrom(id, name));
+  return cited.filter(({ name }) => !known(name)).map(({ file, name }) => {
+    const [option] = closest(name, [...names, ...everyId]);
+    return `${file}: depende de ${name}, que não é demanda nem SPEC${option ? ` (seria ${option}?)` : ''}`;
+  });
+}
+
+commands.descartar = async (rest, flags) => {
+  const spec = activeSpec(flags);
+  if (typeof flags.motivo !== 'string') fail(`diga por quê: ${TOOL} descartar --motivo "<razão>". O código fica como está; só a SPEC sai de active.`);
+  const areas = loadAreas();
+  const lessons = spec.memory.map(parseMemoryLine).filter((memory) => memory && MEMORY_SECTION[memory.kind] && areas.has(ownerOf(memory.area, areas)));
+  const editors = new Map();
+  for (const { area: name, kind, slug, text } of lessons) {
+    const area = ownerOf(name, areas);
+    if (!editors.has(area)) editors.set(area, editArea(read(areaFile(area))));
+    editors.get(area).set(MEMORY_SECTION[kind], slug ?? slugify(text), ruleLine(slug ?? slugify(text), text, shortId(spec.id)));
+  }
+  const sections = [...spec.sections.filter(({ title, lines }) => title === null || lines.join('').trim()), { title: 'Descarte', lines: [`${now()}: ${flags.motivo}`] }];
+  const discard = `docs/discard/${spec.id}`;
+  const writes = new Map([[`${discard}/main.md`, joinSections(sections)], ...attachments(spec, discard), ...[...editors].map(([area, editor]) => [areaFile(area), editor.text()])]);
+  const links = movedLinks({ move: { from: spec.dir, to: discard }, writes, busy: draftDocs() });
+  for (const [file, text] of links.changed) writes.set(file, text);
+  transaction(writes, [spec.dir, claimFile(spec.id)]);
+  say(`descartada: docs/discard/${spec.id}/main.md${lessons.length ? `, com ${plural(lessons.length, 'aprendizado levado', 'aprendizados levados')} para as áreas` : ''}`, 'o código não foi tocado.', ...leftLinks(links.left));
+  return 0;
+};
+
+/** O aviso vai direto para a principal, num commit à parte: a pasta de trabalho e a branch da SPEC não mudam. */
+commands.avisar = async (rest, flags) => {
+  const spec = activeSpec(flags);
+  const file = claimFile(spec.id);
+  const remote = git(['remote'], { soft: true }).out.split('\n')[0].trim();
+  const base = manifest().ramos_protegidos.find((name) => [`refs/remotes/${remote}/${name}`, `refs/heads/${name}`].some((ref) => git(['rev-parse', '--verify', '-q', ref], { soft: true }).ok)) ?? fail('não achei a branch principal neste clone');
+  const shared = remote && git(['rev-parse', '--verify', '-q', `refs/remotes/${remote}/${base}`], { soft: true }).ok;
+  const parent = gitText(['rev-parse', shared ? `refs/remotes/${remote}/${base}` : `refs/heads/${base}`]);
+  if (git(['cat-file', '-e', `${parent}:${file}`], { soft: true }).ok) return say(`já avisada na ${base}: ${file}`);
+  const text = [`**SPEC:** ${spec.id}`, `**Título:** ${spec.title}`, `**Branch:** ${spec.branch}`, `**Áreas:** ${spec.areas.join(', ')}`, `**Desde:** ${spec.state('abertura', {}).em ?? now()}`, `**Quem:** ${git(['config', 'user.name'], { soft: true }).out.trim() || 'não informado'}`, '', 'Em desenvolvimento nessa branch: a SPEC de lá é a que vale. Este aviso sai quando ela fechar.', ''].join('\n');
+  const index = path.join(os.tmpdir(), `specctl-aviso-${process.pid}`);
+  const plumb = (args, input) => {
+    const result = spawnSync('git', args, { cwd: root, encoding: 'utf8', input, env: { ...process.env, GIT_INDEX_FILE: index } });
+    if (result.status !== 0) fail(`git ${args[0]}: ${result.stderr.trim()}`);
+    return result.stdout.trim();
+  };
+  try {
+    plumb(['read-tree', parent]);
+    plumb(['update-index', '--add', '--cacheinfo', `100644,${plumb(['hash-object', '-w', '--stdin'], text)},${gitText(['rev-parse', '--show-prefix'])}${file}`]);
+    const commit = plumb(['commit-tree', plumb(['write-tree']), '-p', parent, '-m', `docs: avisa que ${spec.id} está em desenvolvimento`]);
+    say(`aviso pronto: ${file}, no commit ${commit.slice(0, 12)}, sobre a ${base}. Falta publicar, com o ok do usuário:`, shared ? `  git push ${remote} ${commit}:refs/heads/${base}` : `  na ${base}: git merge --ff-only ${commit}`);
+  } finally {
+    fs.rmSync(index, { force: true });
+  }
+  return 0;
+};
+
+commands.status = async (rest, flags) => {
+  const areas = loadAreas();
+  const lines = [];
+  if (specDirs('active').length) {
+    const spec = activeSpec(flags);
+    const status = contractStatus(spec, areas, findProofs(areaNamesOf(areas, spec)));
+    const changed = changedFiles(spec);
+    const pause = spec.state('pausa');
+    lines.push(`${spec.id}: ${spec.title} · porte ${spec.size} · branch ${spec.branch}`, `arquivo: ${spec.dir}/main.md`, '', 'pedido:', spec.request, '');
+    if (status.length) lines.push(`contrato (${status.filter((item) => item.ok).length} de ${status.length} com prova):`, ...statusLines(spec, status), '');
+    if (pause) lines.push(`parou em ${pause.em}: ${pause.nota}`, '');
+    lines.push(...mapLine(spec));
+    if (changed.length) lines.push(`código alterado: ${changed.join(', ')}`);
+    if (changed.length && greenSuite()) lines.push('suíte completa: verde neste código');
+    lines.push(...nextSteps(spec, status, changed));
+  } else lines.push(`nenhuma SPEC ativa em ${currentBranch() || 'HEAD'}`);
+  const others = specsInOtherBranches();
+  if (others.length) lines.push('', 'em outras branches:', ...others.map((spec) => `- ${spec.title} (${spec.branch}): ${spec.id}`));
+  const future = futureList();
+  if (future.length) lines.push('', 'guardadas em docs/future:', ...future.map((item) => `- ${item.name}${item.depends.length ? ` (espera ${item.depends.join(', ')})` : ''}: ${item.summary}`));
+  say(lines);
+  return 0;
+};
+
+commands.pausar = async (rest, flags) => {
+  const spec = activeSpec(flags);
+  const note = hideSecrets(rest.join(' ').trim());
+  if (note.length < 10) fail(`conte onde parou e o que vem depois: ${TOOL} pausar "<nota>"`);
+  if (onProtected()) fail(`você está em ${currentBranch()}; pause na branch da SPEC (${spec.branch})`);
+  spec.save('pausa', { em: now(), nota: note });
+  writeJournal(spec, [{ kind: 'pausa', text: note }]);
+  const commit = manifest().commit === 'automatico' && !flags['sem-commit'] ? commitPaths([...changedFiles(spec), spec.dir, 'docs/future'], commitMessage(`wip: ${spec.title}\n\n${note}`, spec.id)) : null;
+  say(`pausada${commit ? `, com o trabalho salvo no commit ${commit}` : ''}. Para voltar: git switch ${spec.branch} e ${TOOL} status`);
+  return 0;
+};
+
+commands.anotar = async (rest, flags) => {
+  const input = await readInput(rest.includes('-'));
+  const text = [rest.filter((word) => word !== '-').join(' '), input].filter(Boolean).join('\n');
+  if (text.trim().length < 10) fail(`uso: ${TOOL} anotar "decisão: <o que foi escolhido, e por quê>"\nTipos: ${NOTE_KINDS.join(', ')}`);
+  const spec = activeSpec(flags);
+  const entries = text.split('\n').filter((line) => line.trim()).map((line) => {
+    const [, given, body] = /^\s*(?:-\s*)?([\p{L}]+):\s+(.+)$/u.exec(line) ?? [];
+    const kind = NOTE_KINDS.find((name) => plain(name) === plain(given ?? ''));
+    return kind ? { kind, text: body } : { kind: 'nota', text: line.replace(/^\s*-\s+/, '') };
+  });
+  say(`${plural(writeJournal(spec, entries), 'anotação', 'anotações')} em ${spec.dir}/journal.md`);
+  return 0;
+};
+
+/** De onde veio uma regra: as SPECs que a criaram ou mudaram, e o que cada uma registrou sobre ela. */
+commands.porque = async (rest) => {
+  const areas = loadAreas();
+  const key = rest[0] ?? fail(`uso: ${TOOL} porque <area/regra>`);
+  const rule = key.includes('/') ? findRule(areas, key) : null;
+  const words = `${key.replace(/[/-]/g, ' ')} ${rule?.text ?? ''}`;
+  const cites = new RegExp(`(?<![\\w/-])${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w/-])`);
+  const born = rule?.spec ? new RegExp(`^${rule.spec}`) : null;
+  const specs = ['active', 'archive', 'discard'].flatMap((phase) => specDirs(phase).map((id) => ({ id, dir: `docs/${phase}/${id}` })))
+    .map((spec) => ({ ...spec, main: read(`${spec.dir}/main.md`) }))
+    .filter(({ id, main }) => born?.test(id) || cites.test(main)).sort((a, b) => a.id.localeCompare(b.id));
+  if (!rule && !specs.length) {
+    const near = closest(key, allKeys(areas));
+    fail(`nada registrado sobre ${key}.${near.length ? ` Parecidas: ${near.join(', ')}.` : ''} Por assunto: ${TOOL} buscar <termos>`);
+  }
+  say(`${key}: ${rule?.text ?? '(não vale mais)'}${rule?.spec ? ` (${rule.spec})` : ''}`);
+  const area = areas.get(splitKey(key)[0]);
+  const notes = area ? [...area.decisions, ...area.traps, ...area.rejected] : [];
+  const near = scores(notes, words, 3).map((points, index) => ({ points, text: notes[index] })).filter(({ points }) => points > 0).sort((a, b) => b.points - a.points).slice(0, 3);
+  if (near.length) say(`na área ${area.name}:`, ...near.map(({ text }) => `  ${oneLine(text, 260)}`));
+  for (const { id, dir, main } of specs.slice(-6)) {
+    const lines = main.split('\n').map((text, index) => ({ text, line: index + 1, file: 'main.md' })).filter(({ text }) => cites.test(text));
+    const others = filesUnder(dir).filter((file) => file.endsWith('.md') && !file.endsWith('/main.md')).flatMap((file) => {
+      const name = file.slice(dir.length + 1);
+      const entries = name === 'journal.md' ? journalEntries(dir) : [];
+      return (entries.length ? entries : splitPassages(read(file)).map(({ text, line }) => ({ text, line }))).map((entry) => ({ ...entry, file: name }));
+    });
+    const points = scores(others.map(({ text }) => text), words, 3);
+    const told = others.map((entry, index) => ({ ...entry, points: cites.test(entry.text) ? Infinity : points[index] })).filter((entry) => entry.points > 0).sort((a, b) => b.points - a.points).slice(0, 4).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+    say(`${dir}: ${documentTitle(dir)}`, ...[...lines.slice(0, 6), ...told].map(({ file, line, text }) => `  ${file}:${line} ${oneLine(text.replace(/^- (?:\[.\] )?/, ''), 320)}`));
+  }
+  if (specs.length > 6) say(`e mais ${specs.length - 6} SPECs anteriores`);
+  return 0;
+};
+
+// ───────────────────────────────────────────── consulta e conferência
+
+/** A frase do trecho que mais tem palavras da busca. */
+function glimpse(text, wanted) {
+  const hits = (part) => new Set(searchWords(part).filter((word) => wanted.has(word))).size;
+  const parts = text.replace(/^#{1,6} .*$/gm, '').split(/\n|(?<=[.;:!?]) /).map((part) => part.trim()).filter(Boolean);
+  return parts.map((part) => [hits(part), part]).sort((a, b) => b[0] - a[0])[0]?.[1] ?? '';
+}
+
+commands.buscar = async (rest) => {
+  const about = rest.join(' ');
+  const wanted = new Set(searchWords(about));
+  if (!wanted.size) fail(`uso: ${TOOL} buscar <termos>`);
+  const LABEL = { regras: 'regra', decisões: 'decisão em', armadilhas: 'armadilha em', 'já rejeitado': 'rejeitado em' };
+  const own = [...loadAreas().values()].flatMap(areaItems).map(({ name, kind, slug, line, passage }) =>
+    passage ? { ...passage, file: areaFile(name), owner: name } : { owner: `${name}/${slug}`, title: '', text: line, place: `${LABEL[kind]} ${kind === 'regras' ? `${name}/${slug}` : name}` });
+  const entries = [...own, ...writtenPassages()];
+  const points = scores(entries.map(({ title, text }) => `${title} ${text}`), about);
+  const seen = new Map();
+  const hits = entries.map((entry, index) => ({ ...entry, points: points[index] })).filter((hit) => hit.points > 0).sort((a, b) => b.points - a.points)
+    .filter(({ owner }) => seen.set(owner, (seen.get(owner) ?? 0) + 1).get(owner) <= 2);
+  const lines = hits.slice(0, 12).map(({ place, file, title, text, ...where }) => (place
+    ? `- ${place}: ${oneLine(text.replace(/^- (?:\S+\/\S+: )?/, ''), 220)}`
+    : `- ${file}:${span(where)} "${oneLine(title, 60)}": ${oneLine(glimpse(text, wanted), 220)}`));
+  say(lines.length ? [...lines, ...(hits.length > 12 ? [`… há mais; use termos mais específicos`] : [])] : 'nada encontrado na memória do projeto');
+  return 0;
+};
+
+/** Depois de um merge por união, "Arquivos" e "Keywords" podem vir em dobro: juntar as listas é sempre certo. */
+function joinRepeatedLists(area) {
+  const lines = area.sections[0].lines;
+  let fixed = false;
+  for (const label of ['Keywords', 'Arquivos principais']) {
+    const same = lines.filter((line) => line.startsWith(`**${label}:**`));
+    if (same.length < 2) continue;
+    const joined = unique(same.flatMap((line) => splitList(line.slice(label.length + 5))));
+    const first = lines.indexOf(same[0]);
+    lines.splice(0, lines.length, ...lines.map((line, index) => (index === first ? `**${label}:** ${joined.join(', ')}` : line)).filter((line, index) => index === first || !line.startsWith(`**${label}:**`)));
+    fixed = true;
+  }
+  if (fixed) write(areaFile(area.name), joinSections(area.sections));
+  return fixed;
+}
+
+/** Para quem fecha a SPEC sem o specctl, por outra ferramenta: a pasta já está em archive ou discard, e os links dos outros documentos vão atrás. */
+commands.links = async ([id = '']) => {
+  const phase = ['archive', 'discard'].find((name) => specDirs(name).includes(id));
+  if (!phase) fail(`uso: ${TOOL} links <SPEC que já está em docs/archive ou docs/discard>`);
+  const { changed, left } = movedLinks({ move: { from: `docs/active/${id}`, to: `docs/${phase}/${id}` }, only: true });
+  for (const [file, text] of changed) write(file, text);
+  say(`links para ${id} acertados em ${plural(changed.size, 'documento', 'documentos')}`, ...leftLinks(left));
+  return 0;
+};
+
+commands.lint = async (rest, flags) => {
+  const problems = [];
+  const notes = [];
+  // No dia a dia só avisa, para não travar quem está no meio do trabalho; no CI, barra.
+  const strict = flags.ci ? problems : notes;
+  if (!readJson(MANIFEST, null)) problems.push(`${MANIFEST} não é um JSON válido`);
+  let areas = loadAreas();
+  let prosaic = 0;
+  if (flags.corrigir && [...areas.values()].filter(joinRepeatedLists).length) areas = loadAreas();
+  for (const area of areas.values()) {
+    problems.push(...area.problems.map((problem) => `${areaFile(area.name)}: ${problem}`));
+    if (/^(?:<{7}|>{7}|={7})(?: |$)/m.test(read(areaFile(area.name)))) problems.push(`${areaFile(area.name)}: marca de conflito de merge`);
+    if (!area.summary) notes.push(`${area.name}: sem resumo`);
+    if (area.legacy) notes.push(`${area.name}: tem texto em "Estado atual" que ainda não virou regra com chave`);
+    else if (!area.rules.size && area.prose.length) prosaic++;
+    if (area.rules.size > 60) notes.push(`${area.name}: ${area.rules.size} regras; divida a área para a leitura continuar leve`);
+  }
+  if (prosaic) notes.push(`${plural(prosaic, 'área ainda é', 'áreas ainda são')} só texto corrido. A leitura mostra o trecho que fala do pedido; para virar regra com chave e prova, reescrever.mjs, do kit`);
+  const index = buildIndex(areas);
+  if (read('docs/INDEX.md').trim() !== index.trim()) {
+    if (flags.corrigir) write('docs/INDEX.md', index);
+    else strict.push(`docs/INDEX.md está desatualizado: ${TOOL} lint --corrigir`);
+  }
+  const over = claims().filter((claim) => claim.over);
+  if (over.length && flags.corrigir) for (const { id } of over) fs.rmSync(at(claimFile(id)));
+  else notes.push(...over.map(({ id }) => `${claimFile(id)}: a SPEC já encerrou; lint --corrigir apaga o aviso`));
+  strict.push(...lostDependencies());
+  const links = flags['sem-links'] ? { changed: new Map(), left: [] } : movedLinks();
+  notes.push(...leftLinks(links.left));
+  for (const [file, text] of links.changed) {
+    if (flags.corrigir) write(file, text);
+    else strict.push(`${file}: tem link para uma SPEC que mudou de pasta: ${TOOL} lint --corrigir`);
+  }
+  if (!flags.ci && onProtected() && specDirs('active').length) problems.push(strayOpen(specDirs('active')));
+  const specs = specDirs('active').map((id) => loadSpec('active', id));
+  const pending = specs.flatMap((spec) => spec.contract.filter((item) => item.action === 'nova').map((item) => item.key));
+  const proofs = findProofs([...areas.keys()]);
+  const keys = new Set([...allKeys(areas), ...pending]);
+  // Só o que parece regra escrita errado: "tools/list" e "providers/default" são texto comum do código.
+  const loose = [...proofs].filter(([key]) => !keys.has(key)).map(([key, [place]]) => ({ key, place, option: closest(key, [...keys], 0.7)[0] }));
+  notes.push(...loose.filter(({ option }) => option).slice(0, 10).map(({ key, place, option }) => `${place.file}:${place.line} cita ${key}, que não é regra (seria ${option}?)`));
+  const total = allKeys(areas).length;
+  const proven = allKeys(areas).filter((key) => proofs.has(key)).length;
+
+  if (flags.ci) {
+    if (specs.length) problems.push(`SPEC ainda aberta: ${specs.map((spec) => spec.id).join(', ')}. Feche antes do merge`);
+    const base = typeof flags.base === 'string' ? gitText(['merge-base', 'HEAD', flags.base]) : '';
+    if (typeof flags.base === 'string' && !base) problems.push(`não achei a base ${flags.base}; o checkout precisa do histórico (fetch-depth: 0)`);
+    if (base) {
+      const files = gitList(['diff', '--name-only', '--no-renames', '--relative', base, 'HEAD']);
+      let file = '';
+      for (const line of git(['diff', '--no-color', '--no-renames', '--unified=0', '--relative', '--dst-prefix=b/', base, 'HEAD', '--', 'docs']).out.split('\n')) {
+        if (line.startsWith('+++ ')) file = line.slice(6);
+        const secret = line.startsWith('+') && secretIn(line, file);
+        if (secret) problems.push(`${file}: parece ${secret}. Troque a credencial e tire do texto (se for exemplo, inclua em segredos_ignorar no ${MANIFEST})`);
+      }
+      // Fechada aqui é a que a base não tinha arquivada: migração e acerto de link também tocam nas antigas.
+      const before = new Set(gitList(['ls-tree', '--name-only', base, 'docs/archive/']));
+      const closed = unique(files.map((file) => /^docs\/archive\/(SPEC-[^/]+)\//.exec(file)?.[1]).filter(Boolean)).filter((id) => !before.has(`docs/archive/${id}`) && exists(`docs/archive/${id}/main.md`));
+      const free = /^Spec: livre/m.test(gitText(['log', '--format=%B', `${base}..HEAD`]));
+      if (files.some((file) => !isDocs(file) && !file.startsWith('.github/')) && !closed.length && !free) problems.push('há mudança de código sem SPEC fechada. Se ela não altera comportamento, um commit precisa dizer "Spec: livre, <motivo>"');
+      const shut = closed.map((id) => loadSpec('archive', id));
+      // Vale a hora do fechamento: demanda da versão antiga fecha hoje com um id de meses atrás.
+      const shutAt = (spec) => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.exec(spec.text('Fechamento'))?.[0] ?? spec.id.replace(/^SPEC-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2}).*$/, '$1-$2-$3 $4:$5');
+      const removedSince = (key, time) => shut.some((spec) => shutAt(spec) >= time && spec.contract.some((item) => item.action === 'remove' && item.key === key));
+      for (const spec of shut) {
+        for (const { action, key } of spec.contract) {
+          if (!['nova', 'muda'].includes(action)) continue;
+          if (findRule(areas, key)) {
+            if (!proofs.has(key)) problems.push(`${spec.id}: nenhum teste cita ${key}`);
+          } else if (!removedSince(key, shutAt(spec))) problems.push(`${spec.id}: ${action} ${key} não está em ${areaFile(splitKey(key)[0])}`);
         }
       }
     }
   }
-  // sinal de contexto (não-bloqueante) — só depois de TODOS os gates permitirem a escrita
-  if (gated) {
-    const sug = maybeSuggestCompact(input, root);
-    if (sug) out(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: sug } }));
+  say(...problems.map((problem) => `erro: ${problem}`), ...notes.map((note) => `aviso: ${note}`), `${plural(areas.size, 'área', 'áreas')}, ${plural(total, 'regra', 'regras')}, ${proven} com teste que as cita${problems.length ? '' : ' · sem erros'}`);
+  return problems.length ? 1 : 0;
+};
+
+// ───────────────────────────────────────────── hooks do Claude Code e do Codex
+
+/** Início de sessão, retomada, /clear e compactação: o mapa do projeto e onde o trabalho parou. */
+/** O fim da história, para quem volta de um resumo de contexto: três linhas curtas. */
+function lastNotes(spec) {
+  const entries = journalEntries(spec.dir).filter(({ text }) => !/\*\*pausa\*\*/.test(text));
+  return entries.length ? [`journal (${plural(entries.length, 'anotação', 'anotações')}, em ${spec.dir}/journal.md), as últimas:`, ...entries.slice(-3).map(({ text }) => `  ${oneLine(text.replace(/\*\*/g, ''), 200)}`)] : [];
+}
+
+commands.brief = async () => {
+  const areas = loadAreas();
+  const { projeto } = manifest();
+  const lines = [`SDD · ${projeto ?? path.basename(root)} · branch ${currentBranch() || 'HEAD'}`];
+  for (const id of specDirs('active')) {
+    const spec = loadSpec('active', id);
+    const status = contractStatus(spec, areas, findProofs(areaNamesOf(areas, spec)));
+    const pause = spec.state('pausa');
+    lines.push(
+      `SPEC ativa: ${id} · ${spec.title} · porte ${spec.size} · ${status.filter((item) => item.ok).length} de ${status.length} com prova`,
+      `pedido: ${oneLine(spec.request, 500)}`,
+      ...statusLines(spec, status).map((line) => oneLine(line, 200)),
+      ...(pause ? [`parou em ${pause.em}: ${pause.nota}`] : []),
+      ...lastNotes(spec),
+      ...nextSteps(spec, status, changedFiles(spec)).slice(0, 8),
+    );
   }
-  process.exit(0);
-}
+  const others = specsInOtherBranches();
+  if (others.length) lines.push(`em outras branches: ${others.slice(0, 8).map((spec) => `${spec.title} (${spec.branch})`).join('; ')}${others.length > 8 ? ` e mais ${others.length - 8}` : ''}`);
+  const future = futureList();
+  if (future.length) lines.push(`guardadas em docs/future: ${future.slice(0, 12).map((item) => item.name).join(', ')}${future.length > 12 ? ` e mais ${future.length - 12}` : ''}`);
+  lines.push(`Áreas (regras em docs/features/<área>.md; ${TOOL} contexto <área> mostra as de uma):`);
+  const map = (max) => [...areas.values()].map((area) => `- ${area.name}${area.rules.size ? ` (${plural(area.rules.size, 'regra', 'regras')})` : ''}: ${oneLine(area.summary, max)}`);
+  const used = lines.join('\n').length;
+  // Nenhuma área some do mapa: sem espaço para os resumos, eles encurtam; se ainda não couber, ficam os nomes.
+  const fits = [map(400), map(110)].find((rows) => used + rows.join('\n').length < 9000);
+  lines.push(...(fits ?? [[...areas.keys()].join(', ')]));
+  if (!areas.size) lines.push('- nenhuma ainda: a primeira SPEC cria a sua com --areas +nome');
+  say(lines);
+  return 0;
+};
 
-function cmdStampCheck() {
-  const input = readStdinJson();
-  if (!input) process.exit(0);
-  const ti = input.tool_input || {};
-  const fp = ti.file_path;
-  if (!fp || !exists(fp)) process.exit(0);
-  const abs = path.resolve(fp);
-  const root = hookRoot(fp);
-  const rel = root ? relOf(root, abs) : path.basename(abs);
-  let buf;
-  try { buf = fs.readFileSync(abs); } catch { process.exit(0); }
-  if (buf.length > 2 * 1024 * 1024 || buf.includes(0)) process.exit(0); // binário/grande: ignora
-  let txt = buf.toString('utf8');
-  // 1) resolve {{NOW}} — só em docs/ e entrypoints (não corromper templates de código do projeto)
-  const eligible = root && (rel.startsWith('docs/') || ['CLAUDE.md', 'AGENTS.md'].includes(rel));
-  if (eligible && txt.includes('{{NOW}}')) {
-    txt = txt.split('{{NOW}}').join(now());
-    writeFile(abs, txt);
-    out(`[stamp-check] {{NOW}} resolvido para ${now()} em ${rel}`);
+/** Guarda o que o usuário disse, fora do Git: o pedido entra literal na SPEC, as citações podem ser conferidas e o journal conta a história. */
+commands.ouvir = async () => {
+  const event = JSON.parse((await readInput(true)) || '{}');
+  const from = { sessao: event.session_id ?? null, ...(event.transcript_path ? { transcricao: event.transcript_path, lido: fs.statSync(event.transcript_path, { throwIfNoEntry: false })?.size ?? 0 } : {}) };
+  if (event.tool_name === 'AskUserQuestion') {
+    const answers = Object.entries(event.tool_response?.answers ?? event.tool_input?.answers ?? {});
+    return keepHeard('pedidos.jsonl', answers.map(([pergunta, answer]) => ({ ...from, texto: [answer].flat().join(', '), pergunta })).filter(({ texto }) => texto));
   }
-  // 2) timestamps novos ±24h (warn stdout)
-  const underDocs = !!root && rel.startsWith('docs/');
-  let newText = '';
-  if (typeof ti.new_string === 'string') newText = ti.new_string;
-  else if (Array.isArray(ti.edits)) newText = ti.edits.map((e) => e.new_string || '').join('\n');
-  // Write sob docs/: valida o content COMPLETO (timestamps inventados no início também contam — R.6)
-  else if (typeof ti.content === 'string') newText = underDocs ? ti.content : ti.content.split(/\r?\n/).slice(-40).join('\n');
-  else if (underDocs) newText = txt; // Write sob docs/ sem content no payload: valida o arquivo inteiro
-  const oldText = typeof ti.old_string === 'string' ? ti.old_string : (Array.isArray(ti.edits) ? ti.edits.map((e) => e.old_string || '').join('\n') : '');
-  const drift = [];
-  for (const m of newText.matchAll(/\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}\b/g)) {
-    if (oldText.includes(m[0]) || drift.includes(m[0])) continue;
-    const t = parseTs(m[0]);
-    if (t && Math.abs(t.getTime() - Date.now()) > 24 * 3600 * 1000) drift.push(m[0]);
+  // No Claude Code a skill vem como /spec; no Codex, como $spec ou como link para o arquivo dela.
+  const text = String(event.prompt ?? '').replace(/^(?:\[\$spec(?:-\w+)?\]\([^)]*\)|[/$]spec(?:-\w+)?)(?=\s|$)\s*/, '').trim();
+  return keepHeard('pedidos.jsonl', text && !AUTOMATIC.test(text) ? [{ ...from, texto: text.slice(0, 60_000) }] : []);
+};
+
+/** Impede editar à mão o que é gerado ou já foi fechado. */
+commands.guarda = async () => {
+  const event = JSON.parse((await readInput(true)) || '{}');
+  const input = event.tool_input ?? {};
+  // O Codex edita por patch: um texto só, com um ou mais arquivos.
+  const patch = String(input.command ?? input.patch ?? input.input ?? '');
+  const patched = [...patch.matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+?)\s*$/gm)].map(([, file]) => file);
+  const targets = [input.file_path ?? input.notebook_path, ...patched].filter(Boolean);
+  const reasons = targets.flatMap((target) => {
+    const file = path.relative(root, path.resolve(root, target)).replace(/\\/g, '/');
+    if (file === 'docs/INDEX.md') return [`${file} é gerado: ${TOOL} lint --corrigir`];
+    if (/^docs\/(?:archive|discard)\//.test(file)) return [`${file} é registro de SPEC encerrada. Mudança nova é SPEC nova`];
+    if (/^docs\/active\/[^/]+\/\.estado\//.test(file)) return [`${file} é o lacre do contrato, e só a ferramenta grava ali: ${TOOL} status mostra o que falta`];
+    return [];
+  });
+  if (!reasons.length) return 0;
+  // Resposta em JSON, e não código de saída: o PowerShell troca o 2 por 1, e aí a edição passaria.
+  say(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reasons.join('\n') } }));
+  return 0;
+};
+
+/** Formato e conferências de cada comando: o que alguém iria procurar no código. */
+const HELP = {
+  abrir: () => [
+    `${TOOL} abrir "<título curto>" --porte P|M|G --areas a,b [--pedido arquivo] [- <<'FIM']`,
+    ...Object.entries(SIZES).map(([size, text]) => `  ${size}: ${text}`),
+    'Cria a branch spec/<título> (se você está num ramo protegido) e docs/active/<SPEC>/main.md, e mostra as regras das áreas.',
+    '- áreas: as do mapa (brief); "+nome" cria uma nova.',
+    '- pedido: entra sozinho, com as palavras do usuário. Se o hook que o guarda não roda aqui, mande o texto na entrada ou com --pedido.',
+    '- contrato: se você já sabe as linhas, mande na mesma entrada (formato em "ajuda contrato"), e ele já sai lacrado.',
+    '- título igual a um nome de docs/future abre a demanda guardada.',
+    '- o que já estava alterado na pasta fica fora da SPEC; para incluir: abrir --inclui-alteracoes',
+  ],
+  contrato: () => [
+    ...contractHelp('G', 'area').slice(3),
+    '',
+    'O que cada linha faz no fechamento: nova e muda gravam o texto na área; remove tira de lá; vale não muda a regra, só exige a prova, e com "(suposto)" a sua interpretação vira decisão na área; entrega não vira regra.',
+    'Confere: "nova" não pode existir na área; "muda", "vale" e "remove" precisam existir; "entrega" diz como conferir; no porte G há ## Desenho. As seções Fora, Desenho e Tarefas são livres e opcionais no P e no M.',
+    'Mande quantas vezes quiser: linha com a mesma chave substitui a anterior, seção enviada substitui a seção inteira.',
+  ],
+  mapa: () => [
+    `${TOOL} mapa <módulo> --ler <arquivo,arquivo>   o pedido pronto para um subagente ler esses arquivos e gravar o mapa`,
+    `${TOOL} mapa <módulo> - <<'FIM'                 grava o mapa na pasta da SPEC, e confere se cada arquivo:linha existe`,
+    `${TOOL} mapa [módulo]                           mostra os mapas`,
+    'Para quando o código da demanda não cabe com folga num contexto só. O mapa sobrevive ao resumo do contexto, entra no recorte de cada tarefa e vai para o arquivo com a SPEC, onde a próxima demanda o encontra.',
+  ],
+  tarefa: () => [`${TOOL} tarefa <n>`, 'O recorte de uma tarefa de ## Tarefas para um subagente: arquivos, regras, desenho, contexto das áreas e limites.'],
+  testar: () => [
+    `${TOOL} testar [arquivos] [--tudo] [--de-novo]`,
+    '- sem nada: provas do contrato, testes alterados, testes das áreas tocadas e dos módulos mudados, com tipos e lint ao lado. Teste lento (provas_lentas no manifesto) fica para o fechar.',
+    '- com arquivos: só eles.',
+    '- --tudo: a suíte completa; não repete se já passou neste mesmo código (--de-novo força).',
+    'Diz o que falta provar. Com tudo provado, ou quase, quebra de propósito as linhas mudadas, em cópias da pasta, e conta as quebras que nenhum teste percebeu.',
+    `Prova é o teste que cita a chave da regra (area/regra) no título ou num comentário. Entrega manual se registra com: ${TOOL} provar <nome> "<o que você viu>"`,
+  ],
+  provar: () => [`${TOOL} provar <entrega> "<passos e resultado>"`, 'Registra a conferência de uma linha "entrega ... | manual:". Regra se prova com teste, não aqui.'],
+  revisao: () => [
+    `${TOOL} revisao        o recorte para quem vai revisar`,
+    `${TOOL} revisao - <<'FIM'   registra os achados, um por linha: [bloqueia|importa|menor] arquivo:linha: o que acontece e quando`,
+    'Pedida no porte G, em área sensível (areas_sensiveis no manifesto), menos no P de até três linhas de contrato, e em mudança de mais de 400 linhas de código. Achado que bloqueia ou importa precisa de resposta no fechar.',
+  ],
+  fechar: () => [
+    `${TOOL} fechar [--mensagem "<commit>"] [--motivo "<por quê>"] [--instavel "<por quê>"] [--sem-memoria] [--sem-commit] - <<'FIM'`,
+    '- area decisão nome-curto: o que foi escolhido e o que se perde com isso',
+    '- area armadilha nome-curto: o que engana quem mexe aqui',
+    '- area rejeitado nome-curto: caminho descartado e por quê',
+    '- area esquecer nome-antigo: por que a anotação deixou de valer',
+    '- area resumo: ...            (obrigatório em área nova; também dá para mandar arquivos: e palavras:)',
+    'achado 1: corrigido em src/a.js',
+    'FIM',
+    '',
+    'As regras do contrato vão sozinhas para as áreas, e arquivo novo entra sozinho no mapa da área. Não edite docs/features nem docs/INDEX.md para isso.',
+    'Confere tudo antes de gravar, e lista todas as pendências de uma vez:',
+    '- cada linha nova, muda ou vale tem teste que cita a chave; regra removida não é mais citada; entrega tem a conferência registrada ou o comando passando;',
+    '- o diff e os documentos não têm segredo, nem o código marca de conflito, debugger ou .only; teste desligado, verificação a menos, aviso silenciado ou arquivo temporário pede --motivo;',
+    '- regra mudada (muda) tem linha nova no teste que a cita; se só a redação mudou, --motivo;',
+    '- todo requisito numerado do pedido (RF-1) aparece numa linha do contrato ou em ## Fora;',
+    '- achados da revisão respondidos, quando ela foi pedida;',
+    '- nos portes M e G há memória registrada, ou --sem-memoria;',
+    '- ninguém mudou as mesmas regras na base enquanto isso;',
+    '- os testes percebem o código quebrado de propósito: quebra que passou aparece uma vez, e repetir o comando aceita;',
+    '- suíte completa, tipos e lint passam (não roda de novo se já passaram neste código). O que falha roda sozinho uma vez: passou, e já existia antes da SPEC, é instável, e --instavel fecha sem repetir a suíte.',
+    'Grava áreas, índice e docs/archive, e faz um commit só com o código da SPEC e os docs. --mensagem é o commit inteiro, com rodapé de coautoria se você usa; a linha "Spec: ..." entra sozinha.',
+  ],
+  adiar: () => [`${TOOL} adiar <chave> --cita "<frase do usuário, palavra por palavra>"`, 'Tira uma linha do contrato e a guarda em docs/future; com --de-vez, quando ele não a quer mais, não guarda. Só vale com a palavra dele: a frase é conferida com o que ele digitou.'],
+  guardar: () => [`${TOOL} guardar <slug> [--depende outro-slug] [--ordem 1] - <<'FIM'`, 'o que é, para quem, e o que o pedido diz sobre isso', 'FIM', `Fica em docs/future/<slug>.md. Para começar: ${TOOL} abrir <slug>`],
+  descartar: () => [`${TOOL} descartar --motivo "<razão>"`, 'Encerra a SPEC sem fechar. O código fica como está; a seção Memória dela vai para as áreas.'],
+  pausar: () => [`${TOOL} pausar "<onde parou e o que vem depois>"`, 'Commita o trabalho na branch da SPEC, com a nota. Quem voltar vê a nota no início da sessão.'],
+  avisar: () => [`${TOOL} avisar`, 'Anuncia a SPEC na branch principal, em docs/claims/<SPEC>.md, para quem trabalha em outro clone ou máquina. Monta o commit e mostra o push; quem publica é você, com o ok do usuário.', 'O abrir recusa a demanda que já tem aviso. O fechar e o descartar apagam o aviso.'],
+  status: () => [`${TOOL} status`, 'Pedido, contrato com o que já tem prova, código alterado, próximo passo, SPECs em outras branches e demandas guardadas.'],
+  contexto: () => [`${TOOL} contexto <área,área | assunto>`, 'Regras, decisões, armadilhas e arquivos das áreas. A área "projeto", se existir, vem sempre junto. Com um assunto (ou SPEC aberta), traz também os trechos das SPECs encerradas que falam dele.'],
+  anotar: () => [`${TOOL} anotar "decisão: <o que foi escolhido, e por quê>"`, `Tipos: ${NOTE_KINDS.join(', ')}. Várias de uma vez, uma por linha, com "-" e a entrada.`, 'Vai para o journal.md da SPEC, que segue com ela para o arquivo. Entram sozinhos: o que o usuário escreveu ou respondeu, as frases que explicam algo nas suas respostas e nas dos subagentes, mudança de contrato, adiamento e pausa.'],
+  links: () => [`${TOOL} links <SPEC>`, 'Para SPEC fechada sem o specctl: leva para o arquivo os links dos outros documentos. O fechar já faz isso sozinho.'],
+  porque: () => [`${TOOL} porque <area/regra>`, 'De onde veio a regra: as SPECs que a criaram ou mudaram, com as linhas do contrato, do fechamento e do journal que falam dela.'],
+  buscar: () => [`${TOOL} buscar <termos>`, 'Procura em todo o docs/ (áreas, SPECs encerradas, demandas guardadas, guias) e devolve os trechos que mais falam disso, com arquivo e linhas.'],
+  lint: () => [`${TOOL} lint [--corrigir] [--ci --base origin/main]`, 'Confere o formato das áreas, o índice e se cada "Depende de" aponta para demanda ou SPEC que existe. --corrigir refaz o índice.', '--ci transforma em erro o aviso de índice e de dependência, e barra SPEC aberta, código sem SPEC e, na SPEC que fechou desde a base, regra sem teste ou que não chegou à área.'],
+};
+
+commands.ajuda = async (rest) => {
+  const name = ALIASES[rest[0]] ?? rest[0];
+  if (HELP[name]) return say(HELP[name]());
+  say(
+    `specctl ${VERSION}: ${TOOL} <comando>`,
+    '',
+    'ciclo:',
+    '  abrir "<título>" --porte P|M|G --areas a,b    cria a branch e a SPEC, e mostra as regras das áreas',
+    '  contrato -                      recebe, confere e lacra o contrato (também Desenho, Fora e Tarefas)',
+    '  mapa [módulo] [--ler arquivos]  mapa do código, feito por subagentes quando ele não cabe no seu contexto',
+    '  tarefa <n>                      recorte de uma tarefa, para um subagente',
+    '  testar [arquivos] [--tudo]      só o que a mudança afeta; --tudo roda a suíte, sem repetir código já aprovado',
+    '  provar <chave> "<evidência>"    registra uma conferência manual',
+    '  anotar "decisão: <o quê, e por quê>"   guarda no journal da SPEC o que explica o caminho',
+    '  revisao [-]                     recorte para o revisor, ou registro dos achados',
+    '  fechar - [--mensagem "..."]     confere tudo, atualiza as áreas, arquiva e commita',
+    '',
+    'gestão:',
+    '  status | pausar "<nota>" | descartar --motivo "..."',
+    '  adiar <chave> --cita "<frase do usuário>"   só ele reduz o contrato',
+    '  guardar <slug> -                demanda para depois, em docs/future',
+    '  avisar                          anuncia a SPEC na branch principal, para os outros clones',
+    '',
+    'consulta:',
+    '  contexto <áreas ou assunto> | porque <area/regra> | buscar <termos> | lint [--corrigir] [--ci --base origin/main]',
+    '',
+    `Formato e tudo o que um comando confere: ${TOOL} ajuda <comando>. Está tudo lá; não precisa abrir o código.`,
+  );
+  return 0;
+};
+
+// ───────────────────────────────────────────── entrada
+
+const ALIASES = { new: 'abrir', open: 'abrir', contract: 'contrato', task: 'tarefa', verify: 'testar', test: 'testar', review: 'revisao', 'revisão': 'revisao', close: 'fechar', retomar: 'status', next: 'status', search: 'buscar', map: 'mapa', help: 'ajuda', '--help': 'ajuda', '-h': 'ajuda' };
+const SWITCHES = new Set(['tudo', 'de-novo', 'inclui-alteracoes', 'sem-memoria', 'sem-commit', 'sem-links', 'corrigir', 'ci']);
+
+export function parseArgs(argv) {
+  const flags = {};
+  const rest = [];
+  for (let index = 0; index < argv.length; index++) {
+    const match = /^--([a-z-]+)(?:=([\s\S]*))?$/.exec(argv[index]);
+    if (!match) rest.push(argv[index]);
+    else if (match[2] !== undefined) flags[match[1]] = match[2];
+    else if (SWITCHES.has(match[1]) || argv[index + 1] === undefined || argv[index + 1].startsWith('--')) flags[match[1]] = true;
+    else flags[match[1]] = argv[++index];
   }
-  if (drift.length) out(`[stamp-check] AVISO (R.6): timestamp(s) fora de ±24h do relógio (NOW=${now()}): ${drift.slice(0, 3).join(', ')} — use {{NOW}} ou o NOW injetado, nunca invente data.`);
-  // 3) secret-scan no arquivo tocado (deny-feedback = exit 2)
-  const hits = scanSecrets(txt);
-  if (hits.length) {
-    const h = hits[0];
-    deny(`[stamp-check] SEGREDO detectado (${h.tipo}, linha ${h.line}) em ${rel}. R.15: docs NUNCA guardam segredos — substitua AGORA por <REDACTED:${h.tipo}> e ROTACIONE a credencial exposta (exceção auditada ao append-only cobre a remediação).`);
-  }
-  process.exit(0);
+  return { flags, rest };
 }
 
-function cmdSessionClose() {
-  const input = readStdinJson();
-  if (input && input.stop_hook_active) process.exit(0); // avisa UMA vez
-  const root = findRoot(process.cwd());
-  if (!root) process.exit(0);
-  const act = activeSpecs(root);
-  if (!act.length) process.exit(0);
-  // spawnSync direto: o stdout NÃO pode ser trimado (o 1º caractere de status pode ser espaço)
-  const st = spawnSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' });
-  if (st.error || st.status !== 0) {
-    process.stderr.write(`[session-close] AVISO: git status falhou: ${(st.stderr || (st.error && st.error.message) || '').trim()} — verificação de journal pulada\n`);
-    process.exit(0);
-  }
-  const changed = (st.stdout || '').split('\n').filter((l) => l.trim()).map((l) => {
-    let p = l.slice(3).trim();
-    if (p.includes(' -> ')) p = p.split(' -> ')[1];
-    return p.replace(/^"|"$/g, '');
-  });
-  const codeChanged = changed.some((p) => !p.startsWith('docs/') && !p.startsWith('.scratch/') && !p.startsWith('.claude/'));
-  const journalChanged = act.some((s) => changed.includes(`docs/active/${s.id}/journal.md`));
-  if (codeChanged && !journalChanged) {
-    out(JSON.stringify({
-      decision: 'block',
-      reason: `Código alterado nesta sessão sem atualização do journal da SPEC ativa (R.6.1). Antes de encerrar: sobrescreva o SNAPSHOT e adicione uma entrada datada ao LOG em docs/active/${act[0].id}/journal.md — ou registre por que não se aplica.`,
-    }));
-  }
-  process.exit(0);
-}
+const FLAGS = {
+  abrir: ['porte', 'areas', 'pedido', 'inclui-alteracoes'],
+  contrato: ['motivo', 'aprovado'],
+  mapa: ['ler'],
+  testar: ['tudo', 'de-novo'],
+  fechar: ['motivo', 'mensagem', 'instavel', 'sem-memoria', 'sem-commit'],
+  adiar: ['cita', 'de-vez'],
+  guardar: ['depende', 'ordem'],
+  descartar: ['motivo'],
+  pausar: ['sem-commit'],
+  lint: ['corrigir', 'ci', 'base', 'sem-links'],
+};
 
-// ---------------------------------------------------------------- self-test
+/** Comandos que passam o que foi dito para o journal. Os outros só leem. */
+const TELLS = new Set(['contrato', 'testar', 'revisao', 'anotar', 'adiar', 'pausar', 'fechar', 'descartar']);
 
-const SELF = path.resolve(process.argv[1]);
-function runCli(cwd, args, input) {
-  const r = spawnSync(process.execPath, [SELF, ...args], { cwd, encoding: 'utf8', input });
-  return { code: r.status === null ? -1 : r.status, out: (r.stdout || '') + (r.stderr || '') };
-}
-function stManifest() {
-  return JSON.stringify({
-    schema: SCHEMA, template_revision: VERSION, installed_at: '2026-01-01 10:00',
-    policy: 'standard', interop: 'none', product: null,
-    commands: { test: '', typecheck: '', lint: '', dev: '', e2e: '' },
-  }, null, 2) + '\n';
-}
-function stBase(tmp, name) {
-  const root = P(tmp, name);
-  for (const d of ['features', 'active', 'future', 'archive', 'discard', 'claims', 'programs']) {
-    fs.mkdirSync(P(root, 'docs', d), { recursive: true });
-  }
-  fs.mkdirSync(P(root, '.scratch'), { recursive: true });
-  writeFile(P(root, 'docs', '.spec-system.json'), stManifest());
-  writeFile(P(root, 'docs', 'TAXONOMY.md'), '# TAXONOMY\n\n- core — núcleo do sistema (aliases proibidos: nucleo→core)\n');
-  writeFile(P(root, 'docs', 'RULES.md'), '# RULES (fixture)\n\nNúcleo mínimo para self-test.\n');
-  const g = gitRun(['init', '-q'], root);
-  if (!g.ok) process.stderr.write(`[self-test] AVISO: git init falhou (${g.err}) — fixtures seguem sem git\n`);
-  return root;
-}
-function stFeatureCore(concludedPrefix, extraLine = '') {
-  return `# Feature: core
-
-**Keywords:** núcleo, base
-**Arquivos principais:**
-  - src/core.ts
-**Resumo:** Núcleo do sistema de exemplo do self-test.
-${extraLine}
-## Specs desta feature
-
-### Concluídas
-
-${concludedPrefix ? `- ${concludedPrefix}-exemplo-arquivada | 2026-01-12 | \`abc1234\` | Exemplo` : ''}
-
-### Planejadas (future/)
-
-## Estado atual
-
-Estado inicial de exemplo.
-
-## Decisões arquiteturais ativas
-
-- **DEC-20260110-1000-exemplo** (ativa) — decisão de exemplo.
-
-## Alternativas consideradas e rejeitadas
-
-## Gotchas
-
-## Estado congelado (se houver)
-`;
-}
-function stMain(idTs, o = {}) {
-  const crits = o.criterios || ['- [ ] critério pendente | verify: `node -e "process.exit(0)"`'];
-  return `# SPEC-${idTs}: exemplo
-
-**Status:** ${o.status || 'active'}
-**Porte:** ${o.porte || 'M'}
-**Owner:** ${o.owner || '@tester'}
-**Criada:** ${o.criada || '2026-01-10 10:00'}
-**Ativada:** ${o.ativada || '2026-01-10 10:05'}
-**Concluída:** ${o.concluida || '—'}
-**Pausada em:** ${o.pausada || '—'}
-**Commit final:** ${o.commitFinal || '—'}
-**Keywords:** exemplo
-**Features:** ${o.features || 'core'}
-**Branch:** ${o.branch || '—'}
-**Programa:** —
-**Workspace:** —
-**Origem:** self-test
-**Resumo:** SPEC de exemplo do self-test.
-
-## Objetivo
-
-Exercitar o lint.
-
-## Escopo
-
-**DENTRO:**
-- exemplo
-
-**FORA:**
-- resto
-
-## Implementação
-
-Trivial.
-
-## Critério de aceite
-
-${crits.join('\n')}
-${o.extra || ''}`;
-}
-function stJournal(idTs, { conclusao = false, snapshotDone = false } = {}) {
-  let j = makeJournal(idTs, '2026-01-10 10:05');
-  // snapshotDone: simula um SNAPSHOT sobrescrito (SPEC pronta para fechar) — sem placeholders do template
-  if (snapshotDone) j = j.replace('início — nada feito ainda', 'feature entregue').replace('<primeiro passo concreto>', '—').replace('<fase>', 'impl');
-  j += '\n## 2026-01-10 10:05 — [ativação] SPEC ativada\n';
-  if (conclusao) j += '\n## 2026-01-12 12:00 — [conclusão] Entregue\n';
-  return j;
-}
-const ST_ARCH = '20260110-1000';
-const ST_ACT = '20260601-0900';
-function stArchiveSpec(root, { digest = 'ok', criterios, journal } = {}) {
-  const id = `SPEC-${ST_ARCH}-exemplo-arquivada`;
-  const dir = P(root, 'docs', 'archive', id);
-  writeFile(P(dir, 'main.md'), stMain(ST_ARCH, {
-    status: 'done', concluida: '2026-01-12 12:00', commitFinal: '`abc1234`',
-    criterios: criterios || ['- [x] Funciona de ponta a ponta (2026-01-12 11:50, commit `abc1234`, verify: exit 0)'],
-  }));
-  writeFile(P(dir, 'journal.md'), journal || stJournal(ST_ARCH, { conclusao: true }));
-  if (digest === 'ok') writeFile(P(dir, 'digest.md'), '# Digest\n\nObjetivo: exemplo. Entregue: núcleo. Decisões: nenhuma. Gotchas: nenhum.\nCommits: `abc1234`.\n');
-  else if (digest === 'big') writeFile(P(dir, 'digest.md'), '# Digest\n\n' + 'x'.repeat(2100) + '\n');
-  return id;
-}
-function stActiveSpec(root, { criterios, porte } = {}) {
-  const id = `SPEC-${ST_ACT}-exemplo-ativa`;
-  const dir = P(root, 'docs', 'active', id);
-  writeFile(P(dir, 'main.md'), stMain(ST_ACT, { status: 'active', criterios, porte }));
-  writeFile(P(dir, 'journal.md'), stJournal(ST_ACT));
-  writeFile(P(root, 'docs', 'claims', `${id}.md`), makeClaim({ id, title: 'exemplo', owner: '@tester', branch: 'feature/x', features: 'core', ativada: '2026-01-10 10:05' }));
-  return id;
-}
-// commit de fixture (identidade local, sem gpg/hooks) — retorna false se git indisponível
-function stGitCommit(root) {
-  if (!isDir(P(root, '.git'))) return false;
-  gitRun(['config', 'user.email', 'selftest@example.com'], root);
-  gitRun(['config', 'user.name', 'selftest'], root);
-  if (!gitRun(['add', '-A'], root).ok) return false;
-  return gitRun(['-c', 'commit.gpgsign=false', 'commit', '-q', '--no-verify', '-m', 'fixture'], root).ok;
-}
-// branch de feature (não-main) p/ exercitar guards sob docs/active/ sem esbarrar em R.2
-function stFeatureBranch(root) {
-  if (!isDir(P(root, '.git'))) return false;
-  return gitRun(['checkout', '-q', '-b', 'feature/x'], root).ok;
-}
-// manifesto v4.0.0: os denies novos (LOG-append, verify-spoof, guard-read specctl) ficam DESATIVADOS
-function stManifest40(root) {
-  writeFile(P(root, 'docs', '.spec-system.json'), JSON.stringify({
-    schema: SCHEMA, template_revision: '4.0.0', installed_at: '2026-01-01 10:00',
-    policy: 'standard', interop: 'none', product: null,
-    commands: { test: '', typecheck: '', lint: '', dev: '', e2e: '' },
-  }, null, 2) + '\n');
-}
-// SPEC ativa com id arbitrário (várias na mesma fixture) — main+journal+claim
-function stActiveSpecId(root, idTs, slug, o = {}) {
-  const id = `SPEC-${idTs}-${slug}`;
-  const dir = P(root, 'docs', 'active', id);
-  writeFile(P(dir, 'main.md'), stMain(idTs, { status: 'active', ...o }));
-  writeFile(P(dir, 'journal.md'), o.journal || stJournal(idTs));
-  writeFile(P(root, 'docs', 'claims', `${id}.md`), makeClaim({ id, title: slug, owner: '@tester', branch: 'feature/x', features: o.features || 'core', ativada: '2026-01-10 10:05' }));
-  return id;
-}
-
-function cmdSelfTest() {
-  const tmp = P(os.tmpdir(), `specctl-selftest-${crypto.randomBytes(4).toString('hex')}`);
-  fs.mkdirSync(tmp, { recursive: true });
-  const results = [];
-  const fixture = (name, fn) => {
-    try { fn(); results.push([name, true, '']); }
-    catch (e) { results.push([name, false, e.message]); }
-  };
-  const expect = (cond, msg) => { if (!cond) throw new Error(msg); };
-  const expectRun = (r, code, substr, label) => {
-    expect(r.code === code, `${label}: exit ${r.code} (esperado ${code}) — saída: ${truncate(r.out, 400)}`);
-    if (substr) expect(r.out.includes(substr), `${label}: saída sem "${substr}" — saída: ${truncate(r.out, 400)}`);
-  };
-
-  fixture('valido', () => {
-    const root = stBase(tmp, 'valido');
-    stArchiveSpec(root);
-    stActiveSpec(root);
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(`SPEC-${ST_ARCH}`));
-    expectRun(runCli(root, ['index']), 0, null, 'index');
-    expectRun(runCli(root, ['lint']), 0, null, 'lint');
-  });
-  fixture('checkbox-sem-timestamp', () => {
-    const root = stBase(tmp, 'cb-sem-ts');
-    stActiveSpec(root, { criterios: ['- [x] Feito sem carimbo'] });
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    expectRun(runCli(root, ['lint']), 1, 'sem timestamp', 'lint');
-  });
-  fixture('future-malformada', () => {
-    const root = stBase(tmp, 'future-mal');
-    const id = 'SPEC-20260501-1200-rascunho';
-    writeFile(P(root, 'docs', 'future', id, 'main.md'), stMain('20260501-1200', { status: 'active' }));
-    expectRun(runCli(root, ['lint']), 1, 'coerência pasta↔status', 'lint');
-  });
-  fixture('archive-criterio-aberto', () => {
-    const root = stBase(tmp, 'arch-aberto');
-    stArchiveSpec(root, {
-      criterios: [
-        '- [x] Feito (2026-01-12 11:50, commit `abc1234`, verify: exit 0)',
-        '- [ ] Ficou de fora sem aceite',
-      ],
-    });
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(`SPEC-${ST_ARCH}`));
-    expectRun(runCli(root, ['lint']), 1, 'aceito-incompleto', 'lint');
-  });
-  fixture('archive-sem-digest', () => {
-    const root = stBase(tmp, 'arch-sem-digest');
-    stArchiveSpec(root, { digest: 'none' });
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(`SPEC-${ST_ARCH}`));
-    expectRun(runCli(root, ['lint']), 1, 'digest.md', 'lint');
-  });
-  fixture('discard-legitimo', () => {
-    const root = stBase(tmp, 'discard-ok');
-    const id = 'SPEC-20260301-1500-abandonada';
-    const dir = P(root, 'docs', 'discard', id);
-    writeFile(P(dir, 'main.md'), stMain('20260301-1500', {
-      status: 'discarded', criterios: ['- [ ] não implementado'],
-      extra: '\n## Justificativa de descarte\n\nAbordagem substituída por lib pronta (2026-03-02 09:00).\n',
-    }));
-    writeFile(P(dir, 'journal.md'), stJournal('20260301-1500', { conclusao: true }));
-    writeFile(P(dir, 'digest.md'), '# Digest\n\nDescartada: lib pronta cobre o caso. Lição: pesquisar antes.\n');
-    expectRun(runCli(root, ['lint']), 0, null, 'lint');
-  });
-  fixture('segredo-plantado', () => {
-    const root = stBase(tmp, 'segredo');
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore('', 'chave usada: AKIAIOSFODNN7EXAMPLE\n'));
-    expectRun(runCli(root, ['lint']), 1, 'segredo detectado', 'lint');
-  });
-  fixture('deps-ciclicas', () => {
-    const root = stBase(tmp, 'deps-ciclo');
-    const a = 'SPEC-20260401-1000-no-a';
-    const b = 'SPEC-20260401-1100-no-b';
-    writeFile(P(root, 'docs', 'future', a, 'main.md'), stMain('20260401-1000', { status: 'draft', ativada: '—' }));
-    writeFile(P(root, 'docs', 'future', b, 'main.md'), stMain('20260401-1100', { status: 'draft', ativada: '—' }));
-    writeFile(P(root, 'docs', 'programs', 'alpha.md'), `# Programa: alpha\n\n**Owner:** @tester\n\n- ${a} | depende de: ${b}\n- ${b} | depende de: ${a}\n`);
-    expectRun(runCli(root, ['audit', '--deps']), 1, 'ciclo', 'audit --deps');
-  });
-  fixture('budget-estourado', () => {
-    const root = stBase(tmp, 'budget');
-    stArchiveSpec(root, { digest: 'big' });
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(`SPEC-${ST_ARCH}`));
-    expectRun(runCli(root, ['lint']), 1, 'orçamento excedido', 'lint');
-  });
-  fixture('guard-read-nega', () => {
-    const root = stBase(tmp, 'guard-read');
-    stActiveSpec(root);
-    const bid = 'SPEC-20260201-0800-pausada';
-    writeFile(P(root, 'docs', 'future', bid, 'main.md'), stMain('20260201-0800', { status: 'paused', pausada: '2026-02-02 10:00 — aguardando API' }));
-    writeFile(P(root, 'docs', 'future', bid, 'journal.md'), stJournal('20260201-0800'));
-    const payload = JSON.stringify({ tool_name: 'Read', tool_input: { file_path: P(root, 'docs', 'future', bid, 'journal.md') } });
-    expectRun(runCli(root, ['guard-read'], payload), 2, 'R.8', 'guard-read deny');
-  });
-  fixture('guard-read-allowlist', () => {
-    const root = stBase(tmp, 'guard-allow');
-    const aid = stActiveSpec(root);
-    const bid = 'SPEC-20260201-0800-pausada';
-    writeFile(P(root, 'docs', 'future', bid, 'main.md'), stMain('20260201-0800', { status: 'paused', pausada: '2026-02-02 10:00 — aguardando API' }));
-    writeFile(P(root, 'docs', 'future', bid, 'journal.md'), stJournal('20260201-0800'));
-    writeFile(P(root, 'docs', 'active', aid, '.allow-read'), bid + '\n');
-    const payload = JSON.stringify({ tool_name: 'Read', tool_input: { file_path: P(root, 'docs', 'future', bid, 'journal.md') } });
-    expectRun(runCli(root, ['guard-read'], payload), 0, null, 'guard-read allowlist');
-  });
-  fixture('guard-write-index-gerado', () => {
-    const root = stBase(tmp, 'guard-idx');
-    const payload = JSON.stringify({ tool_name: 'Write', tool_input: { file_path: P(root, 'docs', 'INDEX.md'), content: 'x' } });
-    expectRun(runCli(root, ['guard-write'], payload), 2, 'specctl.mjs index', 'guard-write INDEX');
-  });
-  fixture('guard-write-temporario', () => {
-    const root = stBase(tmp, 'guard-tmp');
-    const payload = JSON.stringify({ tool_name: 'Write', tool_input: { file_path: P(root, 'saida.log'), content: 'log' } });
-    expectRun(runCli(root, ['guard-write'], payload), 2, 'tmp/', 'guard-write temp');
-  });
-  fixture('guard-write-suggest-compact', () => {
-    const root = stBase(tmp, 'guard-ctx');
-    const sid = `st-${crypto.randomBytes(4).toString('hex')}`;
-    const tp = P(tmp, `transcript-${sid}.jsonl`);
-    writeFile(tp, JSON.stringify({ message: { model: 'claude-opus-4-8', usage: { input_tokens: 150000, cache_read_input_tokens: 25000, cache_creation_input_tokens: 1000 } } }) + '\n');
-    const payload = JSON.stringify({ tool_name: 'Write', tool_input: { file_path: P(root, 'docs', 'nota.md'), content: 'oi' }, transcript_path: tp, session_id: sid });
-    const r = runCli(root, ['guard-write'], payload);
-    expectRun(r, 0, 'additionalContext', 'guard-write sugere compact acima do limiar');
-    expect(r.out.includes('[contexto]'), 'guard-write: mensagem [contexto] ausente');
-    const r2 = runCli(root, ['guard-write'], payload);
-    expectRun(r2, 0, null, 'guard-write mesmo bucket');
-    expect(!r2.out.includes('additionalContext'), 'guard-write: re-sugeriu no MESMO bucket (estado por sessão falhou)');
-    // manifesto com context_window=1M: 176k < 250k (limiar 1M) → silêncio, mesmo sem marcador [1m]
-    const manFp = P(root, 'docs', '.spec-system.json');
-    const man = JSON.parse(read(manFp));
-    man.context_window = 1000000;
-    writeFile(manFp, JSON.stringify(man, null, 2));
-    const sid3 = `st-${crypto.randomBytes(4).toString('hex')}`;
-    const payload3 = JSON.stringify({ tool_name: 'Write', tool_input: { file_path: P(root, 'docs', 'nota.md'), content: 'oi' }, transcript_path: tp, session_id: sid3 });
-    const r3 = runCli(root, ['guard-write'], payload3);
-    expectRun(r3, 0, null, 'guard-write janela do manifesto');
-    expect(!r3.out.includes('additionalContext'), 'guard-write: ignorou context_window do manifesto (sugeriu a 176k numa janela 1M)');
-  });
-  fixture('stamp-check-now', () => {
-    const root = stBase(tmp, 'stamp');
-    const fp = P(root, 'docs', 'nota.md');
-    writeFile(fp, 'Atualizado: {{NOW}}\n');
-    const payload = JSON.stringify({ tool_name: 'Write', tool_input: { file_path: fp, content: 'Atualizado: {{NOW}}\n' } });
-    expectRun(runCli(root, ['stamp-check'], payload), 0, null, 'stamp-check');
-    expect(!read(fp).includes('{{NOW}}'), 'stamp-check: {{NOW}} não foi substituído');
-    expect(TS_RE.test(read(fp)), 'stamp-check: timestamp ausente após substituição');
-  });
-  fixture('next-programa', () => {
-    const root = stBase(tmp, 'next-prog');
-    // nó raiz done (arquivado), nó pronto (draft, dep done) e nó bloqueado (draft, dep no nó pronto)
-    const raiz = 'SPEC-20260401-0900-no-raiz';
-    const pronto = 'SPEC-20260401-1000-no-pronto';
-    const blk = 'SPEC-20260401-1100-no-bloqueado';
-    writeFile(P(root, 'docs', 'archive', raiz, 'main.md'), stMain('20260401-0900', { status: 'done', concluida: '2026-04-02 10:00', commitFinal: '`abc1234`' }));
-    writeFile(P(root, 'docs', 'archive', raiz, 'journal.md'), stJournal('20260401-0900', { conclusao: true }));
-    writeFile(P(root, 'docs', 'archive', raiz, 'digest.md'), '# Digest\n\nRaiz concluída.\n');
-    writeFile(P(root, 'docs', 'future', pronto, 'main.md'), stMain('20260401-1000', { status: 'draft', ativada: '—' }));
-    writeFile(P(root, 'docs', 'future', blk, 'main.md'), stMain('20260401-1100', { status: 'draft', ativada: '—' }));
-    writeFile(P(root, 'docs', 'programs', 'demo.md'), `# Programa: demo\n\n**Owner:** @tester\n\n- ${pronto} | depende de: ${raiz}\n- ${blk} | depende de: ${pronto}\n`);
-    const r = runCli(root, ['next']);
-    expectRun(r, 0, '▶ pronto', 'next');
-    expect(r.out.includes(pronto), `next: nó pronto ausente — saída: ${truncate(r.out, 400)}`);
-    expect(r.out.includes('🔒') && r.out.includes(blk), `next: nó bloqueado ausente — saída: ${truncate(r.out, 400)}`);
-    expect(r.out.includes(`aguarda ${pronto}`), `next: motivo do bloqueio ausente — saída: ${truncate(r.out, 400)}`);
-  });
-  fixture('next-roadmap', () => {
-    const root = stBase(tmp, 'next-roadmap');
-    const r1 = 'SPEC-20260501-1000-avulsa-um';
-    const r2 = 'SPEC-20260502-1000-avulsa-dois';
-    writeFile(P(root, 'docs', 'future', r1, 'main.md'), stMain('20260501-1000', { status: 'draft', ativada: '—' }));
-    writeFile(P(root, 'docs', 'future', r2, 'main.md'), stMain('20260502-1000', { status: 'draft', ativada: '—' }));
-    writeFile(P(root, 'docs', 'ROADMAP.md'), `# ROADMAP\n\n1. ${r1}\n2. ${r2}\n`);
-    const r = runCli(root, ['next']);
-    expectRun(r, 0, 'ROADMAP', 'next');
-    expect(r.out.includes(`▶ próximo:  ${r1}`), `next: topo do roadmap ausente — saída: ${truncate(r.out, 400)}`);
-    expect(r.out.includes('· depois:') && r.out.includes(r2), `next: "depois" do roadmap ausente — saída: ${truncate(r.out, 400)}`);
-  });
-  fixture('programs-index', () => {
-    const root = stBase(tmp, 'prog-index');
-    const raiz = 'SPEC-20260601-0900-idx-raiz';
-    const filho = 'SPEC-20260601-1000-idx-filho';
-    const feito = 'SPEC-20260601-0800-idx-feito';
-    writeFile(P(root, 'docs', 'archive', feito, 'main.md'), stMain('20260601-0800', { status: 'done' }));
-    writeFile(P(root, 'docs', 'future', raiz, 'main.md'), stMain('20260601-0900', { status: 'draft', ativada: '—' }));
-    writeFile(P(root, 'docs', 'future', filho, 'main.md'), stMain('20260601-1000', { status: 'draft', ativada: '—' }));
-    writeFile(P(root, 'docs', 'programs', 'demo.md'), `# Programa: demo\n\n**Owner:** @tester\n\n- ${feito} | depende de: —\n- ${raiz} | depende de: —\n- ${filho} | depende de: ${raiz}\n`);
-    expectRun(runCli(root, ['index']), 0, 'PROGRAMS.md', 'index');
-    const p = P(root, 'docs', 'PROGRAMS.md');
-    expect(exists(p), 'programs-index: docs/PROGRAMS.md não foi gerado');
-    const first = read(p);
-    expect(first.includes(GERADO_MARK), 'programs-index: marcador GERADO ausente');
-    expect(first.includes('## demo — aberto · 1/3 · owner @tester'), `programs-index: cabeçalho do bloco incorreto — saída: ${truncate(first, 400)}`);
-    expect(first.includes(`- prontos: ${raiz}`), `programs-index: linha "prontos" ausente — saída: ${truncate(first, 400)}`);
-    expect(first.includes(`- bloqueados: ${filho} (aguarda ${raiz})`), `programs-index: linha "bloqueados" ausente — saída: ${truncate(first, 400)}`);
-    expect(first.includes(`- concluídos: ${feito}`), `programs-index: linha "concluídos" ausente — saída: ${truncate(first, 400)}`);
-    runCli(root, ['index']); // regenera
-    expect(read(p) === first, 'programs-index: regeneração NÃO é idempotente (diff no PROGRAMS.md)');
-    // nó PAUSADO aparece na linha própria (visível, não pegável) — e no next com ⏸
-    const pausado = 'SPEC-20260601-1100-idx-pausado';
-    writeFile(P(root, 'docs', 'future', pausado, 'main.md'), stMain('20260601-1100', { status: 'paused', pausada: '2026-06-02 09:00 — aguardando API' }));
-    writeFile(P(root, 'docs', 'future', pausado, 'journal.md'), stJournal('20260601-1100'));
-    writeFile(P(root, 'docs', 'programs', 'demo.md'), `# Programa: demo\n\n**Owner:** @tester\n\n- ${feito} | depende de: —\n- ${raiz} | depende de: —\n- ${filho} | depende de: ${raiz}\n- ${pausado} | depende de: —\n`);
-    expectRun(runCli(root, ['index']), 0, null, 'index com pausado');
-    const second = read(p);
-    expect(second.includes(`- pausados: ${pausado} (retomar: specctl resume)`), `programs-index: linha "pausados" ausente — saída: ${truncate(second, 400)}`);
-    const rn = runCli(root, ['next']);
-    expect(rn.out.includes('⏸ pausado') && rn.out.includes(pausado), `next: nó pausado ausente — saída: ${truncate(rn.out, 400)}`);
-  });
-  fixture('log-scribe', () => {
-    const root = stBase(tmp, 'log-scribe');
-    const id = stActiveSpec(root);
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    expect(stGitCommit(root), 'git commit indisponível na fixture');
-    const bad = runCli(root, ['log', id, 'tipoerrado', 'x']);
-    expectRun(bad, 1, 'tipo inválido', 'log tipo inválido');
-    expect(bad.out.includes(LOG_TYPES.join(' | ')), `gramática completa ausente no erro — saída: ${truncate(bad.out, 300)}`);
-    expect(bad.out.includes('PowerShell') && bad.out.includes('EOF'), 'erro sem exemplos heredoc/here-string');
-    const multi = runCli(root, ['log', id, 'nota', 'linha1\nlinha2']);
-    expectRun(multi, 1, 'single-line', 'log título multilinha');
-    const r = runCli(root, ['log', id, 'decisão', 'Optamos por X', '--stdin'], 'porque Y\r\nlinha dois\n');
-    expectRun(r, 0, '[decisão] Optamos por X', 'log grava');
-    expect(r.out.includes('porque Y'), `eco do corpo ausente — saída: ${truncate(r.out, 300)}`);
-    expect(r.out.trim().split('\n').length <= 2, `eco acima de 2 linhas — saída: ${truncate(r.out, 300)}`);
-    const j = norm(read(P(root, 'docs', 'active', id, 'journal.md')));
-    expect(/— \[decisão\] Optamos por X\n\nporque Y\nlinha dois\n⎿ commit [0-9a-f]+/.test(j), `entrada/rodapé fora do formato — fim do journal: ${truncate(j.slice(-260), 260)}`);
-    expect(!j.includes('\r'), 'CRLF não normalizado no corpo');
-  });
-  fixture('check-estampa', () => {
-    const root = stBase(tmp, 'check');
-    const id = stActiveSpec(root, {
-      criterios: [
-        '- [ ] validado manualmente com o usuário',
-        '- [ ] roda ponta a ponta | verify: `node -e "process.exit(0)"`',
-      ],
-    });
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    expect(stGitCommit(root), 'git commit indisponível na fixture');
-    const rec = runCli(root, ['check', id, '2']);
-    expectRun(rec, 1, 'rota: node scripts/specctl.mjs verify', 'check recusa critério com verify:');
-    const r = runCli(root, ['check', id, '1', '--evidence', 'aprovado pelo usuário']);
-    expectRun(r, 0, '[x] validado manualmente', 'check estampa');
-    const line = norm(read(P(root, 'docs', 'active', id, 'main.md'))).split('\n').find((l) => l.includes('validado manualmente'));
-    expect(/^- \[x\] validado manualmente com o usuário \(\d{4}-\d{2}-\d{2} \d{2}:\d{2}, commit `[0-9a-f]+`, evidence: aprovado pelo usuário\)$/.test(line), `estampa incorreta: ${line}`);
-    expect(!line.includes('verify:'), 'check escreveu o token verify:');
-  });
-  fixture('digest-gera-e-cap', () => {
-    const root = stBase(tmp, 'digest');
-    const id = stActiveSpec(root);
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    const r = runCli(root, ['digest', id]);
-    expectRun(r, 0, '# Digest — SPEC-', 'digest gera');
-    const dg = P(root, 'docs', 'active', id, 'digest.md');
-    expect(exists(dg), 'digest.md não gravado');
-    expect(digestMeasure(read(dg)) <= 2000, `digest acima de 2000B (LF, HTML descontado): ${digestMeasure(read(dg))}`);
-    expect(read(dg).includes(DIGEST_STUB_NOTE), 'stub auto-doc do cap ausente no digest gerado');
-    const big = runCli(root, ['digest', id, '--stdin'], '# Digest\n\n' + 'x'.repeat(2100) + '\n');
-    expectRun(big, 1, 'corte ~', 'digest --stdin acima do cap');
-    expect(/\d+B > 2000B/.test(big.out), `mensagem acionável ausente — saída: ${truncate(big.out, 300)}`);
-    const ok = runCli(root, ['digest', id, '--stdin'], '# Digest\n\nresumo curto refinado.\n');
-    expectRun(ok, 0, 'digest gravado', 'digest --stdin dentro do cap');
-    expect(read(dg).includes('refinado'), 'digest --stdin não sobrescreveu');
-  });
-  fixture('rollup-orcamento', () => {
-    const root = stBase(tmp, 'rollup');
-    const filler = 'linha de contexto acumulado que ocupa espaço no arquivo da feature. '.repeat(11);
-    let deltas = '';
-    for (let i = 1; i <= 12; i++) deltas += `- SPEC-202601${String(i).padStart(2, '0')}-1000 — delta ${i}: ${filler}\n`;
-    writeFile(P(root, 'docs', 'features', 'core.md'), `# Feature: core
-
-**Keywords:** núcleo, base
-**Resumo:** Núcleo.
-
-## Specs desta feature
-
-### Concluídas
-
-### Planejadas (future/)
-
-## Estado atual
-
-Estado vivo que NÃO pode sair.
-
-### Delta de estado
-
-${deltas}
-## Decisões arquiteturais ativas
-
-- **DEC-20260610-1000-viva** (ativa) — decisão viva que NÃO pode sair.
-
-## Alternativas consideradas e rejeitadas
-
-## Gotchas
-
-- SPEC-20251201-0900 — gotcha antigo: ${filler}
-
-## Estado congelado (se houver)
-`);
-    expect(bytesOf(read(P(root, 'docs', 'features', 'core.md'))) > 8000, 'fixture deve começar acima de 8000B');
-    const r = runCli(root, ['rollup', 'core']);
-    expectRun(r, 0, 'rollup:', 'rollup');
-    const after = norm(read(P(root, 'docs', 'features', 'core.md')));
-    expect(bytesOf(after) <= 8000, `feature ainda acima do cap: ${bytesOf(after)}B`);
-    expect(after.includes('Estado vivo que NÃO pode sair'), 'rollup tocou "Estado atual"');
-    expect(after.includes('decisão viva que NÃO pode sair'), 'rollup tocou "Decisões arquiteturais ativas"');
-    expect(after.includes('SPEC-20260112-1000'), 'rollup moveu bloco novo antes dos antigos');
-    const hist = P(root, 'docs', 'features', 'core.history.md');
-    expect(exists(hist), 'core.history.md não criado');
-    const h = norm(read(hist));
-    expect(h.includes('SPEC-20251201-0900'), 'bloco mais antigo (gotcha) não foi movido primeiro');
-    expect(h.includes('SPEC-20260101-1000'), 'delta mais antigo não movido');
-  });
-  fixture('escalate-one-way', () => {
-    const root = stBase(tmp, 'escalate');
-    const id = stActiveSpec(root, { porte: 'P' });
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    const up = runCli(root, ['escalate', id, 'G']);
-    expectRun(up, 0, 'P → G', 'escalate sobe');
-    expect(norm(read(P(root, 'docs', 'active', id, 'main.md'))).includes('**Porte:** G'), 'Porte não atualizado no main.md');
-    expect(norm(read(P(root, 'docs', 'active', id, 'journal.md'))).includes('[nota] Porte escalado P → G'), '[nota] de escalação ausente no LOG');
-    const down = runCli(root, ['escalate', id, 'M']);
-    expectRun(down, 1, 'ONE-WAY', 'escalate nega rebaixamento');
-    const noCita = runCli(root, ['deescalate', id, 'M']);
-    expectRun(noCita, 1, '--cita', 'deescalate sem --cita nega');
-    const de = runCli(root, ['deescalate', id, 'M', '--cita', 'pode simplificar, M basta']);
-    expectRun(de, 0, 'G → M', 'deescalate com citação');
-    expect(norm(read(P(root, 'docs', 'active', id, 'main.md'))).includes('**Porte:** M'), 'Porte não rebaixado');
-    const j = norm(read(P(root, 'docs', 'active', id, 'journal.md')));
-    expect(/\[aceito-incompleto: "pode simplificar, M basta" \d{4}-\d{2}-\d{2} \d{2}:\d{2}\]/.test(j), `citação no padrão aceito-incompleto ausente — fim do journal: ${truncate(j.slice(-260), 260)}`);
-  });
-  fixture('close-pendencias', () => {
-    const root = stBase(tmp, 'close-pend');
-    const id = stActiveSpec(root, { criterios: ['- [ ] critério manual pendente'] });
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    const dry = runCli(root, ['close', id, '--dry']);
-    expectRun(dry, 1, 'pendência', 'close --dry lista pendências');
-    expect(dry.out.includes(`check ${id} 1`), `rota do check ausente — saída: ${truncate(dry.out, 400)}`);
-    expect(dry.out.includes('[conclusão] ausente'), 'pendência de [conclusão] ausente');
-    expect(dry.out.includes('R.7'), 'pendência R.7 ausente');
-    expect(dry.out.includes('digest.md ausente'), 'pendência de digest ausente');
-    expect(bytesOf(dry.out) <= 1300, `checklist --dry acima do orçamento: ${bytesOf(dry.out)}B`);
-    const r = runCli(root, ['close', id]);
-    expectRun(r, 1, 'pendência', 'close bloqueado imprime o MESMO checklist');
-    expect(r.out.includes(`check ${id} 1`), 'checklist do close bloqueado sem rota');
-    expect(isDir(P(root, 'docs', 'active', id)), 'close bloqueado NÃO pode mover a SPEC');
-  });
-  fixture('close-completo', () => {
-    const root = stBase(tmp, 'close-ok');
-    const id = stActiveSpec(root, { criterios: ['- [ ] roda ponta a ponta | verify: `node -e "process.exit(0)"`'] });
-    writeFile(P(root, 'docs', 'active', id, 'journal.md'), stJournal(ST_ACT, { conclusao: true, snapshotDone: true }));
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(`SPEC-${ST_ACT}`));
-    expect(stGitCommit(root), 'git commit indisponível na fixture');
-    const dry = runCli(root, ['close', id, '--dry']);
-    expectRun(dry, 0, 'pronto: SIM', 'close --dry pronto (só passos automáticos)');
-    const r = runCli(root, ['close', id]);
-    expectRun(r, 0, 'atestado', 'close completo');
-    expect(r.out.includes('verify 1/1'), `atestado sem "verify 1/1" — saída: ${truncate(r.out, 400)}`);
-    expect(r.out.includes('nada mais a rodar'), `atestado sem rodapé — saída: ${truncate(r.out, 400)}`);
-    expect(r.out.includes('finalização') && r.out.includes('deletar a branch'), `atestado sem menu de finalização git — saída: ${truncate(r.out, 500)}`);
-    expect(r.out.trim().split('\n').length <= 30, 'atestado acima de 30 linhas');
-    expect(isDir(P(root, 'docs', 'archive', id)), 'SPEC não movida para docs/archive/');
-    expect(exists(P(root, 'docs', 'archive', id, 'digest.md')), 'digest não gerado no close');
-    expect(exists(P(root, 'docs', 'active', '.gitkeep')), 'docs/active/ sem .gitkeep após close — sumiria em checkout fresco (CI)');
-    const main = norm(read(P(root, 'docs', 'archive', id, 'main.md')));
-    expect(main.includes('**Status:** done') && /\*\*Commit final:\*\* `[0-9a-f]+`/.test(main), 'Status/Commit final não estampados');
-    const again = runCli(root, ['close', id]);
-    expectRun(again, 0, 'já está', 'close idempotente');
-  });
-  fixture('close-snapshot-stale', () => {
-    // bug do bench porte-P: SPEC fechada só via scribe deixava o SNAPSHOT no placeholder e o digest herdava "nada feito ainda"
-    const root = stBase(tmp, 'close-snap');
-    const id = stActiveSpec(root, { criterios: ['- [x] feito (2026-01-12 12:00, commit `abc1234`)'] });
-    writeFile(P(root, 'docs', 'active', id, 'journal.md'), stJournal(ST_ACT, { conclusao: true })); // SNAPSHOT = placeholder do template
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(`SPEC-${ST_ACT}`));
-    const dry = runCli(root, ['close', id, '--dry']);
-    expectRun(dry, 1, 'SNAPSHOT ainda com placeholder', 'close --dry bloqueia SNAPSHOT stale');
-    // ao atualizar o SNAPSHOT, libera; e o digest gerado usa a [conclusão], não o placeholder
-    const jp = P(root, 'docs', 'active', id, 'journal.md');
-    writeFile(jp, read(jp).replace('início — nada feito ainda', 'entregue').replace('<primeiro passo concreto>', '—').replace('<fase>', 'impl'));
-    expect(stGitCommit(root), 'git commit indisponível');
-    const r = runCli(root, ['close', id]);
-    expectRun(r, 0, 'atestado', 'close libera após SNAPSHOT atualizado');
-    const dg = norm(read(P(root, 'docs', 'archive', id, 'digest.md')));
-    expect(!/nada feito ainda/.test(dg), `digest herdou placeholder — saída: ${truncate(dg, 300)}`);
-  });
-  fixture('protected-branch', () => {
-    // trabalho sempre em branch própria: new/activate proibidos em branch protegida (main/master/develop/homolog/hmg)
-    const root = stBase(tmp, 'prot-branch'); // git init → branch default = main ou master (ambas protegidas)
-    if (!stGitCommit(root)) return; // git indisponível: nada a exercitar (mesma postura das demais fixtures git)
-    const r = runCli(root, ['new', 'demo', '--porte', 'P']);
-    expectRun(r, 1, 'branch protegida', 'new em branch protegida deve morrer');
-    expect(r.out.includes('feature/'), 'erro sem rota git checkout -b feature/');
-    // em branch de feature: funciona e o claim registra a Base (a branch protegida ancestral)
-    expect(stFeatureBranch(root), 'checkout feature/x falhou');
-    const r2 = runCli(root, ['new', 'demo', '--porte', 'P']);
-    expectRun(r2, 0, 'criada', 'new em feature/x deve funcionar');
-    const id = (/(SPEC-\d{8}-\d{4}-demo)/.exec(r2.out) || [])[1];
-    const claim = read(P(root, 'docs', 'claims', `${id}.md`));
-    expect(/\*\*Base:\*\*\s*\S/.test(claim) && !/\*\*Base:\*\*\s*—/.test(claim), `claim sem Base detectada — ${truncate(claim, 200)}`);
-  });
-  // ---- Fase 2 (v4.1 comportamento) ----
-  fixture('lint-porte-p-verify', () => {
-    const root = stBase(tmp, 'lint-p-verify');
-    stActiveSpec(root, { porte: 'P', criterios: ['- [ ] roda ponta a ponta | verify: `node -e "0"`'] });
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    const r = runCli(root, ['lint']);
-    expectRun(r, 1, 'porte P não usa verify', 'lint P com verify: erra');
-    expect(r.out.includes('specctl check'), 'erro P-verify sem rota specctl check');
-  });
-  fixture('makeMain-porte-p-scaffold', () => {
-    const root = stBase(tmp, 'mkmain-p');
-    const rn = runCli(root, ['new', 'exemplo-p', '--future', '--porte', 'P']);
-    expectRun(rn, 0, '— fatos do sistema —', 'new --future P');
-    const m = /criada docs\/future\/(SPEC-\S+)/.exec(rn.out);
-    expect(m, `id não achado — saída: ${truncate(rn.out, 300)}`);
-    const main = norm(read(P(root, 'docs', 'future', m[1], 'main.md')));
-    expect(!/\|\s*verify:/.test(main.slice(main.indexOf('## Critério'))), 'scaffold P não deve ter slot verify:');
-    expect(main.includes('<!-- P: feche com: node scripts/specctl.mjs check'), 'comentário auto-doc P ausente');
-    const rg = runCli(root, ['new', 'exemplo-g', '--future', '--porte', 'G']);
-    const mg = /criada docs\/future\/(SPEC-\S+)/.exec(rg.out);
-    const mainG = norm(read(P(root, 'docs', 'future', mg[1], 'main.md')));
-    expect(/\|\s*verify:/.test(mainG), 'scaffold M/G deve manter slot verify:');
-  });
-  fixture('guard-read-specctl', () => {
-    const root = stBase(tmp, 'gr-specctl');
-    const payload = JSON.stringify({ tool_name: 'Read', tool_input: { file_path: P(root, 'scripts', 'specctl.mjs') } });
-    const d = runCli(root, ['guard-read'], payload);
-    expectRun(d, 2, 'close <id> --dry', 'guard-read nega specctl (4.1.0)');
-    expect(d.out.includes('--help'), 'redirect --help ausente');
-    stManifest40(root);
-    expectRun(runCli(root, ['guard-read'], payload), 0, null, 'guard-read permite specctl em 4.0.0');
-  });
-  fixture('guard-write-log-append', () => {
-    const root = stBase(tmp, 'gw-log');
-    stFeatureBranch(root);
-    const id = stActiveSpec(root);
-    const jp = P(root, 'docs', 'active', id, 'journal.md');
-    const anchor = '## LOG (append-only — NUNCA editar entradas antigas)';
-    const newEntry = `${anchor}\n\n## ${now()} — [nota] entrada manual do modelo\n\ncorpo qualquer\n`;
-    const payload = JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: jp, old_string: anchor, new_string: newEntry } });
-    const d = runCli(root, ['guard-write'], payload);
-    expectRun(d, 2, 'specctl log', 'guard-write nega LOG-append (4.1.0)');
-    expect(d.out.includes('--stdin') && d.out.includes('--body-file'), 'deny sem copy-paste --stdin/--body-file');
-    // SNAPSHOT/prosa continuam livres (Edit sem heading de LOG)
-    const okSnap = JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: jp, old_string: '**Onde tô:** início — nada feito ainda', new_string: '**Onde tô:** avancei bastante' } });
-    expectRun(runCli(root, ['guard-write'], okSnap), 0, null, 'guard-write permite edição de SNAPSHOT');
-    // com revision 4.0.0: permite o append (repo v4.0 não quebra)
-    stManifest40(root);
-    expectRun(runCli(root, ['guard-write'], payload), 0, null, 'guard-write permite LOG-append em 4.0.0');
-  });
-  fixture('guard-write-verify-spoof', () => {
-    const root = stBase(tmp, 'gw-spoof');
-    stFeatureBranch(root);
-    const id = stActiveSpec(root);
-    const mp = P(root, 'docs', 'active', id, 'main.md');
-    const oldC = '- [ ] critério pendente | verify: `node -e "process.exit(0)"`';
-    const spoof = '- [x] critério pendente (2026-01-12 10:00, commit `abc1234`, verify: exit 0) | verify: `node -e "process.exit(0)"`';
-    const payload = JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: mp, old_string: oldC, new_string: spoof } });
-    const d = runCli(root, ['guard-write'], payload);
-    expectRun(d, 2, 'só specctl verify grava evidência', 'guard-write nega verify-spoof (4.1.0)');
-    stManifest40(root);
-    expectRun(runCli(root, ['guard-write'], payload), 0, null, 'guard-write permite verify-spoof em 4.0.0');
-  });
-  fixture('brief-agent', () => {
-    const root = stBase(tmp, 'brief-agent');
-    const id = stActiveSpec(root);
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    runCli(root, ['index']);
-    const r = runCli(root, ['brief', '--agent', id]);
-    expectRun(r, 0, `bundle ${id}`, 'brief --agent bundle');
-    expect(r.out.includes('== main.md ==') && r.out.includes('== SNAPSHOT'), 'bundle sem main.md/SNAPSHOT');
-    expect(r.out.includes('Próximos passos'), 'bundle sem próximos passos');
-    expect(r.out.includes('PROIBIDO varrer scripts/specctl.mjs'), 'HARD BAN 5 ausente no bundle');
-  });
-  fixture('audit-anti-fuga', () => {
-    const root = stBase(tmp, 'audit-fuga');
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    stActiveSpecId(root, '20260701-1000', 'porte-p-grande', { porte: 'P', criterios: ['- [ ] c1', '- [ ] c2', '- [ ] c3', '- [ ] c4'] });
-    stActiveSpecId(root, '20260701-1100', 'evidencia-spoof', { porte: 'M', criterios: ['- [x] roda (2026-01-12 10:00, commit `abc1234`, verify: exit 0) | verify: `node -e "0"`'] });
-    const r = runCli(root, ['audit']);
-    expectRun(r, 0, 'sinais de porte M', 'audit anti-fuga: P com >3 critérios');
-    expect(r.out.includes('evidência sem rastro'), `audit "evidência sem rastro" ausente — saída: ${truncate(r.out, 500)}`);
-  });
-  fixture('audit-pr-porte-diff', () => {
-    const root = stBase(tmp, 'audit-pr');
-    const id = 'SPEC-20260701-1200-pr-diff';
-    writeFile(P(root, 'docs', 'active', id, 'main.md'), stMain('20260701-1200', { status: 'active', porte: 'M', criterios: ['- [ ] c1'] }));
-    writeFile(P(root, 'docs', 'active', id, 'journal.md'), stJournal('20260701-1200'));
-    writeFile(P(root, 'docs', 'claims', `${id}.md`), makeClaim({ id, title: 'pr', owner: '@tester', branch: 'feature/x', features: 'core', ativada: '2026-01-10 10:05' }));
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    expect(stGitCommit(root), 'git commit base indisponível');
-    const base = gitRun(['rev-parse', 'HEAD'], root).out;
-    // muda Porte SEM entrada de journal + cresce a feature (crescer feature NUNCA bloqueia — sem ratchet)
-    writeFile(P(root, 'docs', 'active', id, 'main.md'), stMain('20260701-1200', { status: 'active', porte: 'G', criterios: ['- [ ] c1'] }));
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore('') + '\n' + 'x'.repeat(8500) + '\n');
-    expect(stGitCommit(root), 'git commit HEAD indisponível');
-    const r = runCli(root, ['audit', '--pr', '--base', base]);
-    expectRun(r, 1, 'Porte mudou', 'audit --pr: porte-diff sem journal erra');
-    expect(!r.out.includes('ratchet'), `audit --pr NÃO deve mais ratchetar tamanho de feature — saída: ${truncate(r.out, 500)}`);
-  });
-  fixture('budgets-output', () => {
-    const root = stBase(tmp, 'budgets');
-    const rn = runCli(root, ['new', 'exemplo-budget', '--future', '--porte', 'P']);
-    expectRun(rn, 0, '— fatos do sistema —', 'new imprime bloco JIT');
-    const jitN = rn.out.slice(rn.out.indexOf('— fatos do sistema —'));
-    expect(bytesOf(jitN) <= 900, `bloco JIT do new acima de 900B: ${bytesOf(jitN)}`);
-    const m = /criada docs\/future\/(SPEC-\S+)/.exec(rn.out);
-    expect(m, `id do new não achado — saída: ${truncate(rn.out, 300)}`);
-    const id = m[1];
-    const ra = runCli(root, ['activate', id, '--branch', 'feature/x']);
-    expectRun(ra, 0, '— fatos do sistema —', 'activate imprime bloco JIT');
-    const jitA = ra.out.slice(ra.out.indexOf('— fatos do sistema —'));
-    expect(bytesOf(jitA) <= 900, `bloco JIT do activate acima de 900B: ${bytesOf(jitA)}`);
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    const dry = runCli(root, ['close', id, '--dry']);
-    expect(bytesOf(dry.out) <= 1200, `close --dry acima de 1200B: ${bytesOf(dry.out)}`);
-  });
-  fixture('discard-gera-digest', () => {
-    const root = stBase(tmp, 'discard-auto');
-    stFeatureBranch(root);
-    const id = stActiveSpec(root);
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    const r = runCli(root, ['discard', id, '--motivo', 'abordagem substituída por lib pronta']);
-    expectRun(r, 0, 'digest gerado', 'discard gera digest automático (paridade com close)');
-    const dg = P(root, 'docs', 'discard', id, 'digest.md');
-    expect(exists(dg), 'digest.md não foi criado no discard');
-    expect(digestMeasure(read(dg)) <= 2000, 'digest do discard acima de 2000B');
-  });
-  fixture('reopen-archive-para-active', () => {
-    const root = stBase(tmp, 'reopen');
-    stFeatureBranch(root);
-    const id = stArchiveSpec(root);
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(`SPEC-${ST_ARCH}`));
-    const r = runCli(root, ['reopen', id, '--motivo', 'critério 2 aceito sem autorização R.6.2']);
-    expectRun(r, 0, 'reaberta', 'reopen move archive->active');
-    expect(isDir(P(root, 'docs', 'active', id)), 'SPEC não voltou para docs/active/');
-    const main2 = read(P(root, 'docs', 'active', id, 'main.md'));
-    expect(/^\*\*Status:\*\* active/m.test(main2), 'Status não voltou a active');
-    expect(/^\*\*Reaberta em:\*\*/m.test(main2), 'campo **Reaberta em:** ausente');
-    expect(exists(P(root, 'docs', 'claims', `${id}.md`)), 'claim não recriado no reopen');
-    const rf = runCli(root, ['reopen', 'SPEC-19990101-0000-inexistente', '--motivo', 'x']);
-    expect(rf.code === 1, 'reopen de SPEC inexistente deveria falhar');
-  });
-  fixture('roadmap-entrada-morta', () => {
-    const root = stBase(tmp, 'roadmap-morto');
-    stArchiveSpec(root);
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(`SPEC-${ST_ARCH}`));
-    writeFile(P(root, 'docs', 'ROADMAP.md'), `# ROADMAP\n\n1. SPEC-${ST_ARCH}-exemplo-arquivada\n2. SPEC-20990101-0000-typo-inexistente\n`);
-    const r = runCli(root, ['lint']);
-    expect(r.out.includes('NÃO EXISTE'), `lint sem warn de id inexistente no ROADMAP — saída: ${truncate(r.out, 400)}`);
-    expect(r.out.includes('já em archive/'), `lint sem warn de entrada morta (arquivada) no ROADMAP — saída: ${truncate(r.out, 400)}`);
-  });
-  fixture('guard-write-segredo-pre', () => {
-    const root = stBase(tmp, 'guard-secret');
-    stActiveSpec(root);
-    const payload = JSON.stringify({
-      tool_name: 'Edit',
-      tool_input: { file_path: P(root, 'docs', 'features', 'core.md'), old_string: 'x', new_string: 'chave: AKIAIOSFODNN7EXAMPLE' },
-    });
-    expectRun(runCli(root, ['guard-write'], payload), 2, 'R.15', 'guard-write nega segredo PRÉ-write');
-  });
-  fixture('guard-read-grep-archive', () => {
-    const root = stBase(tmp, 'guard-grep');
-    stActiveSpec(root);
-    stArchiveSpec(root);
-    const payload = JSON.stringify({ tool_name: 'Grep', tool_input: { pattern: 'x', path: P(root, 'docs', 'archive') } });
-    expectRun(runCli(root, ['guard-read'], payload), 2, 'R.8', 'guard-read nega Grep em archive/');
-    const free = JSON.stringify({ tool_name: 'Grep', tool_input: { pattern: 'x', path: P(root, 'src') } });
-    expectRun(runCli(root, ['guard-read'], free), 0, null, 'Grep fora de docs/ segue livre');
-  });
-  fixture('team-multi-claim', () => {
-    const root = stBase(tmp, 'team-multi');
-    // manifesto team: multi
-    const man = JSON.parse(read(P(root, 'docs', '.spec-system.json')));
-    man.team = 'multi';
-    writeFile(P(root, 'docs', '.spec-system.json'), JSON.stringify(man, null, 2) + '\n');
-    stFeatureBranch(root);
-    // new + activate → coreografia de publicação impressa
-    const rn = runCli(root, ['new', 'claim-multi', '--future', '--porte', 'P', '--features', 'core']);
-    const id = (/(SPEC-\d{8}-\d{4}-claim-multi)/.exec(rn.out) || [])[1];
-    expect(id, `id não extraído — saída: ${truncate(rn.out, 300)}`);
-    const ra = runCli(root, ['activate', id, '--branch', 'feature/x']);
-    expectRun(ra, 0, 'team: multi', 'activate multi imprime coreografia');
-    expect(ra.out.includes(`claim/${id}`) && ra.out.includes('PR trivial'), `coreografia ausente — saída: ${truncate(ra.out, 400)}`);
-    // capsule carrega team=multi
-    const rc = runCli(root, ['capsule']);
-    expect(rc.out.includes('team=multi'), `capsule sem team=multi — saída: ${truncate(rc.out, 200)}`);
-    // audit avisa claim não publicado na base (claim só existe na feature/x)
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(''));
-    expect(stGitCommit(root), 'commit indisponível');
-    const rau = runCli(root, ['audit']);
-    expect(rau.out.includes('NÃO publicado'), `audit sem aviso de claim não-publicado — saída: ${truncate(rau.out, 400)}`);
-    // em solo, mesmo cenário NÃO avisa
-    man.team = 'solo';
-    writeFile(P(root, 'docs', '.spec-system.json'), JSON.stringify(man, null, 2) + '\n');
-    const rau2 = runCli(root, ['audit']);
-    expect(!rau2.out.includes('NÃO publicado'), 'audit solo não deveria avisar publicação');
-  });
-  fixture('deferred-index', () => {
-    const root = stBase(tmp, 'deferred');
-    stArchiveSpec(root, {
-      criterios: [
-        '- [x] Feito (2026-01-12 11:50, commit `abc1234`, verify: exit 0)',
-        '- [ ] Item deferido [aceito-incompleto: "pode deixar pra v2" 2026-01-12 11:55]',
-      ],
-    });
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(`SPEC-${ST_ARCH}`));
-    expectRun(runCli(root, ['index']), 0, null, 'index');
-    const def = read(P(root, 'docs', 'DEFERRED.md'));
-    expect(def.includes('pode deixar pra v2'), 'DEFERRED.md sem a citação do item deferido');
-    expect(def.includes(`SPEC-${ST_ARCH}-exemplo-arquivada`), 'DEFERRED.md sem o SPEC-id');
-    expectRun(runCli(root, ['lint']), 0, null, 'lint com DEFERRED gerado');
-  });
-
-  fixture('fence-nao-esconde-criterio', () => {
-    const root = stBase(tmp, 'fence-crit');
-    const id = `SPEC-${ST_ARCH}-exemplo-arquivada`;
-    const dir = P(root, 'docs', 'archive', id);
-    // fence com "# comentário" ANTES de um critério aberto: parser antigo achava que a seção acabou ali
-    writeFile(P(dir, 'main.md'), stMain(ST_ARCH, {
-      status: 'done', concluida: '2026-01-12 12:00', commitFinal: '`abc1234`',
-      criterios: [
-        '- [x] Feito (2026-01-12 11:50, commit `abc1234`, verify: exit 0)',
-        'Exemplo de uso:',
-        '```bash',
-        '# roda os testes',
-        'npm test',
-        '- [x] isto é EXEMPLO dentro do fence, não critério',
-        '```',
-        '- [ ] critério REAL aberto depois do fence',
-      ],
-    }));
-    writeFile(P(dir, 'journal.md'), stJournal(ST_ARCH, { conclusao: true }));
-    writeFile(P(dir, 'digest.md'), '# Digest\n\nok.\n');
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(`SPEC-${ST_ARCH}`));
-    const r = runCli(root, ['lint']);
-    expectRun(r, 1, 'aceito-incompleto', 'lint DEVE ver o critério aberto escondido atrás do fence');
-    expect(!r.out.includes('EXEMPLO dentro do fence') || !/aceito-incompleto[^\n]*EXEMPLO/.test(r.out), 'checkbox de exemplo dentro do fence não deveria ser tratado como critério');
-  });
-  fixture('status-mesmo-minuto', () => {
-    const root = stBase(tmp, 'same-minute');
-    const a = 'SPEC-20260101-1000-alpha';
-    const b = 'SPEC-20260101-1000-beta';
-    writeFile(P(root, 'docs', 'archive', a, 'main.md'), stMain('20260101-1000', { status: 'done', concluida: '2026-01-02 12:00', commitFinal: '`abc1234`', criterios: ['- [x] ok (2026-01-02 11:50, commit `abc1234`, verify: exit 0)'] }));
-    writeFile(P(root, 'docs', 'archive', a, 'journal.md'), stJournal('20260101-1000', { conclusao: true }));
-    writeFile(P(root, 'docs', 'archive', a, 'digest.md'), '# Digest\n\nok.\n');
-    writeFile(P(root, 'docs', 'future', b, 'main.md'), stMain('20260101-1000', { status: 'draft', ativada: '—' }));
-    writeFile(P(root, 'docs', 'programs', 'gamma.md'), `# Programa: gamma\n\n**Owner:** @tester\n\n- ${a} | depende de: —\n- ${b} | depende de: ${a}\n`);
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(`SPEC-20260101-1000`));
-    const r = runCli(root, ['next']);
-    // com o bug, `a` (done) resolvia o status de `b` (draft) — e b nunca ficava pronto
-    expect(r.out.includes(b) && /▶|pronto/i.test(r.out), `nó b deveria estar PRONTO (dep done) — saída: ${truncate(r.out, 300)}`);
-  });
-  fixture('fence-nao-prova-r7', () => {
-    const root = stBase(tmp, 'fence-r7');
-    stFeatureBranch(root);
-    const id = stActiveSpec(root, { porte: 'P', criterios: ['- [x] Feito (2026-01-10 11:00, commit `abc1234`) — check'] });
-    // SPEC-id só DENTRO de fence na seção Concluídas — não pode contar como R.7
-    writeFile(P(root, 'docs', 'features', 'core.md'), `# Feature: core
-
-**Keywords:** núcleo
-**Arquivos principais:**
-  - src/core.ts
-**Resumo:** exemplo.
-
-## Specs desta feature
-
-### Concluídas
-
-\`\`\`
-- ${id} | formato de exemplo, não é entrada real
-\`\`\`
-
-## Estado atual
-
-x
-
-## Decisões arquiteturais ativas
-
-## Gotchas
-`);
-    const r = runCli(root, ['close', id, '--dry']);
-    expect(r.code === 1 && r.out.includes('R.7'), `close --dry DEVE bloquear R.7 com id só em fence — saída: ${truncate(r.out, 300)}`);
-  });
-  fixture('close-roda-suite', () => {
-    const root = stBase(tmp, 'close-suite');
-    stFeatureBranch(root);
-    const id = stActiveSpec(root, { porte: 'P', criterios: ['- [x] Feito (2026-01-10 11:00, commit `abc1234`) — check'] });
-    writeFile(P(root, 'docs', 'features', 'core.md'), stFeatureCore(idPrefix(id)));
-    writeFile(P(root, 'docs', 'active', id, 'journal.md'), stJournal(ST_ACT, { conclusao: true, snapshotDone: true }));
-    expect(stGitCommit(root), 'git commit indisponível na fixture');
-    // manifesto com label test que FALHA → close aborta sem mover
-    const man = JSON.parse(read(P(root, 'docs', '.spec-system.json')));
-    man.commands.test = `${JSON.stringify(process.execPath).slice(1, -1)} -e "process.exit(1)"`;
-    writeFile(P(root, 'docs', '.spec-system.json'), JSON.stringify(man, null, 2) + '\n');
-    const rf = runCli(root, ['close', id]);
-    expect(rf.code === 1 && rf.out.includes('suíte do projeto falhou'), `close deveria abortar com suíte falhando — saída: ${truncate(rf.out, 300)}`);
-    expect(isDir(P(root, 'docs', 'active', id)), 'SPEC não pode ter sido movida com suíte falhando');
-    // suíte passa → close completa e atestado mostra suite PASS
-    man.commands.test = `${JSON.stringify(process.execPath).slice(1, -1)} -e "process.exit(0)"`;
-    writeFile(P(root, 'docs', '.spec-system.json'), JSON.stringify(man, null, 2) + '\n');
-    const ok = runCli(root, ['close', id]);
-    expectRun(ok, 0, 'suite PASS', 'close com suíte passando');
-    expect(isDir(P(root, 'docs', 'archive', id)), 'SPEC deveria estar em archive/');
-  });
-
-  out(`== specctl self-test (v${VERSION}) ==`);
-  let pass = 0;
-  for (const [name, ok, why] of results) {
-    if (ok) { pass++; out(`PASS  ${name}`); }
-    else out(`FAIL  ${name} — ${why}`);
-  }
-  out(`\nResultado: ${pass}/${results.length} PASS`);
-  const allOk = pass === results.length;
-  if (allOk) { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { out(`(fixtures mantidas em ${tmp} — remoção falhou)`); } }
-  else out(`fixtures preservadas para inspeção em: ${tmp}`);
-  process.exit(allOk ? 0 : 1);
-}
-
-// ---------------------------------------------------------------- dispatch
-
-const VALUE_FLAGS = ['base', 'motivo', 'porte', 'owner', 'features', 'program', 'workspace', 'branch', 'evidence', 'body-file', 'file', 'cita', 'agent'];
-function parseArgs(argv) {
-  const flags = {}; const pos = [];
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a.startsWith('--')) {
-      const eq = a.indexOf('=');
-      if (eq > -1) flags[a.slice(2, eq)] = a.slice(eq + 1);
-      else {
-        const name = a.slice(2);
-        if (VALUE_FLAGS.includes(name)) {
-          flags[name] = argv[++i];
-          if (flags[name] === undefined) die(`--${name} exige valor`);
-        } else flags[name] = true;
+async function main(argv) {
+  const [given = 'ajuda', ...others] = argv;
+  if (given === '--version') return say(`specctl ${VERSION}`);
+  const name = ALIASES[given] ?? given;
+  const hook = ['brief', 'ouvir', 'guarda'].includes(name);
+  if (!commands[name]) fail(`comando desconhecido: ${given}. Parecidos: ${closest(given, Object.keys(commands), 0.3).join(', ') || 'nenhum'}. Lista: ${TOOL} ajuda`);
+  if (name === 'ajuda') return commands.ajuda(others);
+  if (!root) return hook ? 0 : fail(`não achei ${MANIFEST} daqui para cima: rode na pasta do projeto`);
+  const { flags, rest } = parseArgs(others);
+  if (!hook) {
+    const unknown = Object.keys(flags).filter((flag) => flag !== 'spec' && !(FLAGS[name] ?? []).includes(flag));
+    if (unknown.length) fail(`opção desconhecida em ${name}: ${unknown.map((flag) => `--${flag}`).join(', ')}. Aceitas: ${(FLAGS[name] ?? []).map((flag) => `--${flag}`).join(', ') || 'nenhuma'}`);
+    if (!gitDir()) fail('o projeto precisa ser um repositório git: rode git init');
+    if (TELLS.has(name) && specDirs('active').length === 1 && !onProtected()) {
+      // A história não pode parar o trabalho: se ela falhar, avisa e segue.
+      try {
+        alone('journal.vez', () => catchUp(activeSpec()));
+      } catch (error) {
+        say(`aviso: o journal não foi atualizado (${error.message})`);
       }
-    } else pos.push(a);
+    }
   }
-  return { flags, pos };
-}
-function usage() {
-  process.stderr.write(`specctl v${VERSION} (${SCHEMA}) — CLI única do sistema SPEC (SDD v4)
-uso: node scripts/specctl.mjs <comando> [args]
-
-ciclo de vida:  init · new · activate · pause · resume · reopen <id> --motivo "..." · close <id> [--dry] · archive · discard
-                new: em main/master só --future é permitido (R.2) — SPEC ativa exige branch de feature
-                close: fechamento transacional (verify+digest+archive) — comece por close <id> --dry
-                reopen: archive→active (correção R.6.2 — fechamento indevido); discard não reabre
-scribe:         log <id> <tipo> "título" [--stdin|--body-file <f>] · check <id> <n> [--evidence "..."]
-fechamento:     digest <id> [--stdin|--file <f>] [--fix] · rollup <area> · escalate <id> <M|G> · deescalate <id> <P|M> --cita "..."
-validação:      lint [--strict] [--target-main] · audit [--pr --base <sha>] [--deps] [--main-gate] · verify <id> [--all] · self-test
-contexto:       brief [--compact] [--agent <id>] · capsule · stamp · index · next [--program <slug>] · entrypoints · adopt-workspace <id>
-hooks:          guard-read · guard-write · stamp-check · session-close
-`);
-  process.exit(1);
+  return commands[name](rest, flags);
 }
 
-const [, , cmd, ...rest] = process.argv;
-const { flags, pos } = parseArgs(rest);
-try {
-  switch (cmd) {
-    case 'init': cmdInit(flags); break;
-    case 'new': cmdNew(pos, flags); break;
-    case 'activate': cmdActivate(pos, flags); break;
-    case 'pause': cmdPause(pos, flags); break;
-    case 'resume': cmdResume(pos); break;
-    case 'reopen': cmdReopen(pos, flags); break;
-    case 'archive': cmdArchive(pos); break;
-    case 'discard': cmdDiscard(pos, flags); break;
-    case 'lint': cmdLint(flags); break;
-    case 'audit': cmdAudit(flags); break;
-    case 'index': cmdIndex(); break;
-    case 'next': cmdNext(null, flags); break;
-    case 'brief': cmdBrief(flags); break;
-    case 'capsule': cmdCapsule(); break;
-    case 'stamp': cmdStamp(); break;
-    case 'verify': cmdVerify(pos, flags); break;
-    case 'log': cmdLog(pos, flags); break;
-    case 'check': cmdCheck(pos, flags); break;
-    case 'digest': cmdDigest(pos, flags); break;
-    case 'rollup': cmdRollup(pos); break;
-    case 'escalate': cmdEscalate(pos); break;
-    case 'deescalate': cmdDeescalate(pos, flags); break;
-    case 'close': cmdClose(pos, flags); break;
-    case 'guard-read': cmdGuardRead(); break;
-    case 'guard-write': cmdGuardWrite(); break;
-    case 'stamp-check': cmdStampCheck(); break;
-    case 'session-close': cmdSessionClose(); break;
-    case 'adopt-workspace': cmdAdoptWorkspace(pos); break;
-    case 'entrypoints': cmdEntrypoints(); break;
-    case 'self-test': cmdSelfTest(); break;
-    case '--version': case 'version': out(`specctl ${VERSION} (${SCHEMA})`); break;
-    default: usage();
-  }
-} catch (e) {
-  die(`falha inesperada em '${cmd}': ${e.message}${process.env.SPECCTL_DEBUG ? '\n' + e.stack : ''}`);
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(SELF)) {
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = typeof code === 'number' ? code : 0;
+    },
+    (error) => {
+      // Um hook nunca atrapalha a sessão por defeito dele mesmo.
+      if (['brief', 'ouvir', 'guarda'].includes(process.argv[2])) return;
+      process.stderr.write(`${error instanceof Stop ? error.message : error.stack}\n`);
+      process.exitCode = 1;
+    },
+  );
 }

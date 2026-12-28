@@ -1,210 +1,208 @@
 # Spec System SDD
 
-O Spec System SDD é um kit de *Spec-Driven Development* para executar trabalho de software com IA a partir de especificações versionadas no mesmo repositório do código. **Danilo Pimentel** desenvolveu o núcleo do kit, incluindo o protocolo de ciclo de vida das SPECs, os mecanismos de verificação e, a partir da v4, a CLI `specctl.mjs`.
+O Spec System SDD é um kit de *Spec-Driven Development* para desenvolver software com IA a partir de especificações versionadas no mesmo repositório do código. Foi criado por **Danilo Pimentel**.
 
-Cada SPEC define o resultado esperado, os limites e os critérios de aceite. O agente planeja, implementa, testa, registra evidências e retoma o trabalho a partir desses arquivos. A pessoa responsável aprova o contrato, as mudanças de escopo e o encerramento.
+A ideia central: os arquivos Markdown de `docs/` são a fonte da verdade do projeto. Eles dizem o que o sistema faz, por que faz assim e o que já deu errado. O código os cumpre. Toda mudança de comportamento passa por uma SPEC, com abertura, levantamento, desenvolvimento, teste e fechamento, e o que se aprende nela volta para a memória do projeto.
 
-O Claude Code fornece a sessão, as ferramentas e as skills. O kit adiciona as regras de trabalho, a memória entre sessões, os comandos de ciclo de vida e as verificações reproduzíveis. `scripts/specctl.mjs` é uma CLI Node.js sem dependências npm. Ela prepara contexto, controla transições e executa gates. A sessão do Claude conduz a implementação e escolhe o próximo passo de acordo com a SPEC e o journal.
+A versão atual é a **5.0**. Funciona no **Claude Code** e no **Codex**, com a mesma memória e a mesma ferramenta, em projeto de qualquer linguagem. A ferramenta é a `scripts/specctl.mjs`, uma CLI Node.js sem dependências npm.
+
+## O que a v5 garante
+
+- **O contrato só diminui com a palavra do usuário.** Cada SPEC tem um contrato, com uma linha por regra que nasce, muda ou morre. Depois de lacrado, tirar uma linha exige a frase de quem pediu.
+- **Regra sem teste não fecha.** Cada regra tem uma chave, `area/nome`, e o teste que a prova cita essa chave. A ferramenta confere.
+- **A memória não se contradiz.** No fechamento, a regra mudada substitui a antiga na área. Ela não entra embaixo da velha.
+- **Leitura em camadas.** A sessão começa com uma linha por área. Ao abrir uma SPEC, entram as regras das áreas tocadas. Só depois vêm as SPECs encerradas que falam do assunto, com arquivo e linha.
+- **Teste na hora certa.** Durante o trabalho roda só o que a mudança afeta. A suíte completa roda no fechamento, uma vez por versão do código.
+- **Testes postos à prova.** O fechamento quebra o código de propósito e mostra o que os testes não perceberam.
+- **Trabalho em paralelo.** Em demanda grande, subagentes mapeiam o código, executam tarefas independentes e fazem a revisão.
+- **O porquê fica guardado.** O journal da SPEC registra pedidos, decisões e descobertas, e `specctl porque <area/regra>` diz de onde uma regra veio.
 
 ## Versões
 
 | Branch | Conteúdo |
 | --- | --- |
-| `main` e [`v4.1`](https://github.com/danilo-pimentel/spec-system-sdd/tree/v4.1) | Versão atual com fechamento via `close`, registro via `log` e `check`, hooks adicionais e as oito skills do pipeline no pacote. |
+| `main` e [`v5`](https://github.com/danilo-pimentel/spec-system-sdd/tree/v5) | Versão atual. Contrato lacrado, regra ligada ao teste, Claude Code e Codex, migração das versões anteriores. |
+| [`v4.1`](https://github.com/danilo-pimentel/spec-system-sdd/tree/v4.1) | Versão 4.1, com `close`, `log` e `check`, e as oito skills do pipeline de PRD e TechSpec. |
 | [`v4`](https://github.com/danilo-pimentel/spec-system-sdd/tree/v4) | Versão 4 original, com `specctl.mjs`, journal e hooks. |
-| [`v3`](https://github.com/danilo-pimentel/spec-system-sdd/tree/v3) | Versão 3, com `state.md`, `memory.md` e scripts de manutenção em shell. |
+| [`v3`](https://github.com/danilo-pimentel/spec-system-sdd/tree/v3) | Versão 3, com `state.md`, `memory.md` e scripts em shell. |
 
-A linha 4.1 usa o schema de manifesto `sdd-4.0`. A CLI do pacote reporta `4.1.1` e usa esse valor como `template_revision` ao criar o manifesto. A abertura de `SKILL.md` conserva a referência histórica a `4.1.0`.
+A v5 usa o schema de manifesto `sdd-5`, e a CLI informa `5.0.0`.
 
-## Instalação no Claude Code
+## Instalação
 
-### 1. Prepare o terminal
+### 1. Confira o que é preciso
 
-Você precisa de Git, Node.js 18 ou superior e acesso ao Claude Code pela sua conta ou pelo provedor configurado pela sua organização. O `node` e o `git` precisam funcionar no ambiente em que o Claude chama os hooks. No Windows, o Git for Windows também disponibiliza o Git Bash.
-
-Se precisar instalar a CLI do Claude, use um dos comandos oficiais. No PowerShell, use `winget install Anthropic.ClaudeCode` ou o instalador nativo abaixo.
-
-```powershell
-irm https://claude.ai/install.ps1 | iex
-```
-
-No macOS, Linux ou WSL, use o instalador nativo para shell.
-
-```bash
-curl -fsSL https://claude.ai/install.sh | bash
-```
-
-Abra um novo terminal, se necessário, e confira os executáveis. Se `claude` ou `node` não for reconhecido, corrija o `PATH` antes de continuar. No primeiro `claude`, siga o fluxo de login. Use `/login` no Claude Code se precisar autenticar novamente. [Guia oficial de início rápido do Claude Code](https://code.claude.com/docs/en/quickstart) · [Solução de problemas com a instalação e o PATH](https://code.claude.com/docs/en/troubleshoot-install#fix-your-path)
+Git, Node.js 18 ou superior e o [Claude Code](https://code.claude.com/docs/en/quickstart) ou o Codex. No Windows, o Git for Windows já traz o Git Bash.
 
 ```text
 git --version
 node --version
-claude --version
 ```
 
-### 2. Coloque a skill no projeto de destino
+### 2. Instale o kit na máquina
 
-Clone este repositório ao lado do projeto que receberá o kit. Para clonar enquanto o repositório estiver privado, autentique o Git em uma conta com acesso de leitura. Troque `meu-projeto` pelo caminho do seu projeto. Se estiver começando em uma pasta vazia, crie a pasta e inicialize seu repositório nela com `git init -b main`. Prepare um commit inicial antes de abrir a primeira SPEC, para que as verificações possam registrar o commit de referência.
-
-No PowerShell, partindo da pasta que contém `meu-projeto`:
-
-```powershell
-git clone --branch main https://github.com/danilo-pimentel/spec-system-sdd.git
-if ($LASTEXITCODE -ne 0) { throw 'O clone do kit falhou.' }
-Set-Location -LiteralPath ./meu-projeto -ErrorAction Stop
-$skillDir = '.claude/skills/spec-system-init'
-if (Test-Path -LiteralPath $skillDir) {
-    throw "Já existe $skillDir. Compare a versão instalada antes de substituí-la."
-}
-New-Item -ItemType Directory -Force -Path .claude/skills | Out-Null
-Copy-Item -LiteralPath ../spec-system-sdd/spec-system-init -Destination $skillDir -Recurse -ErrorAction Stop
-claude
+```sh
+git clone https://github.com/danilo-pimentel/spec-system-sdd.git
+node spec-system-sdd/spec-system-init/scripts/instalar.mjs --global
 ```
 
-No macOS, Linux ou WSL, a partir da pasta que contém `meu-projeto`:
+O comando deixa o `/spec-system-init` disponível em todos os seus projetos no Claude Code e, se houver Codex na máquina, o `$spec-system-init` nele. Se já existir uma versão do kit no lugar, ela é guardada em `skills-guardadas/`, ao lado da pasta `skills`, com a data no nome. Para atualizar, rode `git pull` no clone e repita o comando.
 
-```bash
-if git clone --branch main https://github.com/danilo-pimentel/spec-system-sdd.git && cd ./meu-projeto; then
-  skill_dir=.claude/skills/spec-system-init
-  if [ -e "$skill_dir" ]; then
-    printf '%s\n' "Já existe $skill_dir. Compare a versão instalada antes de substituí-la."
-  else
-    mkdir -p .claude/skills &&
-      cp -R ../spec-system-sdd/spec-system-init "$skill_dir" &&
-      claude
-  fi
-fi
-```
+### 3. Leve o SDD para um projeto
 
-O Claude Code carrega a skill do projeto em `.claude/skills/spec-system-init/SKILL.md`. Copie a pasta inteira para manter `templates/` ao lado de `SKILL.md`. Para disponibilizar o inicializador em todos os seus projetos locais, coloque essa mesma pasta em `~/.claude/skills/` (`%USERPROFILE%\.claude\skills\` no Windows). Se houver cópias com o mesmo nome, confira a origem selecionada pelo Claude com `/skills`. [Escopos de skills do Claude Code](https://code.claude.com/docs/en/skills#choose-where-skills-load)
-
-### 3. Inicialize o sistema
-
-No prompt do Claude Code, aberto na raiz do projeto de destino, rode o inicializador do kit.
+Abra uma sessão nova na raiz do projeto, que precisa ser um repositório Git, e peça:
 
 ```text
 /spec-system-init
 ```
 
-O inicializador examina os arquivos do projeto, propõe nome, descrição, stack e os comandos `test`, `typecheck`, `lint`, `dev` e `e2e`. Revise esses valores e confirme o plano. Os comandos ficam no manifesto e devem refletir o que de fato roda na raiz do seu projeto. Deixe vazio um comando que o projeto ainda não oferece.
+O mesmo comando serve para todas as situações:
 
-| Estado do projeto | Fluxo do inicializador |
+| Estado do projeto | O que acontece |
 | --- | --- |
-| Projeto novo | Cria a estrutura documental e instala a CLI, os hooks, `/spec`, as skills do pipeline e o template de CI. |
-| Projeto existente com `docs/`, `CLAUDE.md`, `AGENTS.md` ou configurações do Claude | Pede confirmação para mesclar `docs/` existente, preserva as instruções específicas do projeto nos blocos previstos e integra os hooks ao JSON já existente. Confira o diff das configurações antes de compartilhar o setup. |
-| Versão 3 instalada | Apresenta o plano de migração. Após aprovação, transfere o estado e o histórico para `journal.md`, guarda os arquivos antigos em `*.v3.bak` e propõe os campos novos das SPECs. |
-| Manifesto v4 já presente | Reporta a versão instalada e oferece diagnóstico ou reparo. |
-| Código existente com pouca documentação | Pode propor um bootstrap *brownfield* para documentar áreas reais do projeto sob uma SPEC. |
+| Projeto novo | Instala a CLI, as skills `/spec-*`, o revisor, os hooks e o manifesto. |
+| Projeto com código | Instala do mesmo jeito e propõe levantar a memória inicial, com um subagente por área. |
+| Projeto na v2, v3, v4 ou v4.1 | Mostra o plano de migração e espera o seu ok antes de gravar. |
+| Projeto na v5 | Atualiza o que é do kit e preserva a memória e os seus ajustes. |
 
-`standard` é a política inicial. `strict` acrescenta a confirmação de leitura de contexto de nível 1 prevista nas regras. O manifesto também declara `team: solo|multi`. Em `multi`, a ativação orienta a publicação do claim de trabalho na branch base para dar visibilidade ao time.
+O instalador só escreve no que é dele. Em `CLAUDE.md` e `AGENTS.md`, mexe apenas entre as marcas `sdd:`, e os hooks são somados aos que já existem. Nada é commitado sem o seu pedido. Os hooks passam a valer na sessão seguinte.
 
-Depois de revisar `docs/TAXONOMY.md`, `docs/CONSTITUTION.md`, `docs/.spec-system.json` e o bloco do projeto em `CLAUDE.md`, execute na raiz do projeto:
+Prefere rodar direto, sem o assistente? Na raiz do projeto, com `<kit>` no lugar da pasta `spec-system-init` do clone:
 
-```sh
-node scripts/specctl.mjs --version
-node scripts/specctl.mjs index
-node scripts/specctl.mjs lint
-node scripts/specctl.mjs brief
-```
+| Para | Comando |
+| --- | --- |
+| Instalar ou atualizar | `node <kit>/scripts/instalar.mjs .` |
+| Instalar sem os arquivos do Codex | `node <kit>/scripts/instalar.mjs . --sem-codex` |
+| Ver o plano de migração, sem mudar nada | `node <kit>/scripts/migrar.mjs . --ver` |
+| Migrar | `node <kit>/scripts/migrar.mjs .` |
+| Migrar com SPEC aberta, guardando-a para depois | `node <kit>/scripts/migrar.mjs . --guardar-abertas` |
 
-`index` gera os índices definitivos a partir dos arquivos do projeto, inclusive quando a instalação acabou de copiar o modelo de `docs/INDEX.md`. O resultado esperado de `lint` em uma instalação limpa é zero erros e avisos. `node scripts/specctl.mjs self-test` roda os testes internos da CLI. Reabra o Claude Code nessa raiz para carregar a configuração e experimente `/spec status`. Use `/skills` para conferir as skills e `/hooks` para inspecionar a configuração dos hooks. [Referência de hooks do Claude Code](https://code.claude.com/docs/en/hooks)
+### 4. Confira os comandos de teste
 
-Se o projeto usa GitHub Actions, revise o workflow gerado em `.github/workflows/docs-gate.yml`. O job de PR executa lint estrito, auditoria do diff e das dependências, valida `docs/active/` nos PRs para `main` e verifica se os índices estão atualizados. Para exigir esse resultado no merge, configure o job como check obrigatório na proteção da branch principal. O template inclui uma auditoria semanal e um job de regeneração de índices após push em `main`.
-
-## Primeiro ciclo de trabalho
-
-Crie uma branch de trabalho a partir da base do seu projeto e abra uma sessão do Claude Code na raiz. Em branches protegidas, o kit admite criar rascunhos em `future/`. A ativação ocorre na branch de trabalho.
+O ritmo da v5 depende deles. O instalador descobre o que consegue e grava em `docs/.spec-system.json`. Rode cada um uma vez e corrija o que estiver errado ou vazio:
 
 ```sh
-git switch -c feat/filtro-historico
-claude
+node <kit>/scripts/instalar.mjs . --suite "npm test" --arquivo "node --test {arquivos}" --lint "npm run lint"
 ```
+
+Em `--arquivo`, `{arquivos}` são os testes a rodar, `{pastas}` os pacotes (Go), `{nomes}` as classes (Java e C#) e `{cargo}` os alvos de cada pacote (Rust).
+
+Em projeto do GitHub, a instalação também grava `.github/workflows/docs-gate.yml`. Ele confere, em cada pull request, se a SPEC fechou, se cada regra tem teste e se a memória está em ordem. Para que barre o merge, torne esse check obrigatório na proteção da branch principal.
+
+## Uso no dia a dia
+
+| Você quer | Claude Code | Codex |
+| --- | --- | --- |
+| Entregar uma demanda do começo ao fim | `/spec <o que precisa ser feito>` | `$spec <o que precisa ser feito>` |
+| Continuar de onde parou | `/spec` | `$spec` |
+| Controlar cada etapa | `/spec-abrir`, `/spec-levantar`, `/spec-desenvolver`, `/spec-testar`, `/spec-fechar` | os mesmos nomes, com `$` |
+
+Pedir em português, sem comando nenhum, também funciona: o `CLAUDE.md` e o `AGENTS.md` do projeto ensinam o ciclo ao modelo.
 
 ```text
-/spec Adicionar filtro por período ao histórico de pedidos e provar o resultado com testes.
+/spec Dar 5% de desconto em pedidos com 10 itens ou mais
 ```
 
-1. **Defina a entrega.** O Claude propõe a área da taxonomia, o porte e o responsável no mesmo checkpoint. Revise a minuta de `main.md` no modo de planejamento. Aprovar esse plano valida o contrato.
-2. **Ative a SPEC.** A sessão usa `specctl new` e `activate` para criar o ID, registrar a ativação e abrir o claim. O trabalho ativo fica em `docs/active/SPEC-.../` na branch de trabalho.
-3. **Repita implementação, validação e registro.** Avance por critério ou tarefa, rode as verificações, corrija falhas e registre resultados no journal na hora. O `SNAPSHOT` contém fase, estado e próximo passo. O `LOG` guarda eventos em ordem, com novas entradas via `specctl log`. Para retomar em outra sessão, indique a SPEC e siga o `brief` e o journal.
-4. **Valide e encerre.** Use `/spec fechar` para revisar as pendências de `close <id> --dry`. Em porte P, `check <id> <n>` registra evidência de um critério sem comando `verify:`. Quando houver `verify:`, `specctl verify <id>` roda o comando e carimba os critérios que passaram. Pendências de aceite exigem decisão explícita do usuário por item e registro da resposta.
-5. **Arquive com evidência.** O `close` executa as verificações pendentes e a suíte `commands.test` quando configurada, prepara o `digest.md`, arquiva a SPEC, remove o claim e regenera os índices. Se uma verificação ou a suíte falhar, a SPEC fica ativa. Critérios já verificados conservam a evidência para a próxima tentativa. Ao arquivar, o comando imprime um atestado e os próximos passos de Git para decisão do usuário. Os commits feitos sob a SPEC levam o trailer `Spec: SPEC-<id>`.
+1. **Abertura.** Cria a branch e a SPEC, guarda o pedido e mostra as regras das áreas envolvidas.
+2. **Levantamento.** Escreve e lacra o contrato, com os números e os limites:
 
-Outros comandos no prompt do Claude incluem `/spec status`, `/spec pausar`, `/spec retomar` e `/spec importar <artefato>`. A importação preserva o original em `intake/`, normaliza o material após confirmação e retoma pela fase pendente a partir do contrato local aprovado.
+   ```text
+   nova pedidos/desconto-por-quantidade: Pedido com 10 itens ou mais ganha 5% de desconto; com 9, nenhum
+   ```
 
-## Porte e escolha automática das skills
+   `nova` cria uma regra, `muda` troca o texto de uma que existe, `remove` a tira, `vale` exige prova de uma que já existia e `entrega` cobre o que não vira regra.
+3. **Desenvolvimento.** Escreve código e testes juntos. O teste cita a chave `pedidos/desconto-por-quantidade`.
+4. **Teste.** Roda só o que a mudança afeta e diz o que falta provar.
+5. **Fechamento.** Roda a suíte completa, confere as provas, leva as regras e as decisões para `docs/features/pedidos.md`, arquiva a SPEC e faz o commit. Se faltar algo, diz tudo de uma vez e não grava nada na memória.
 
-A sessão estima o porte pelo volume de arquivos, pelas áreas afetadas e pelo número de critérios. Ela apresenta a proposta no checkpoint e o usuário confirma. O porte orienta o processo conforme a tabela.
+No fim, o modelo conta o que passou a valer e o que decidiu sem você. Merge, push e pull request só acontecem com o seu ok.
 
-| Porte | Processo | Uso do pipeline |
+### Porte
+
+| Porte | Quando | O que muda no processo |
 | --- | --- | --- |
-| **P — pontual** | Ajuste pequeno com objetivo, um a três critérios e journal. | Fluxo direto do SDD, com `check` para critérios sem `verify:` e suíte do projeto no fechamento quando configurada. |
-| **M — médio** | `main.md` completo atua como mini-PRD. O journal acompanha as fases e os critérios têm `verify:` quando aplicável. | Fluxo direto do SDD, sem PRD ou TechSpec separados. Se a tarefa crescer, a sessão registra a decisão e pode escalonar a SPEC. |
-| **G — grande** | Trabalho que abrange várias áreas ou sessões e pede uma escolha explícita antes de redigir `main.md`. | A sessão recomenda **completo**, **só TechSpec**, **só tasks** ou **sem pipeline**, conforme o trabalho. O usuário confirma o caminho e, se houver pipeline, o modo de execução. |
+| **P** | Um comportamento, uma área. | Contrato curto e fechamento direto. |
+| **M** | Várias regras ou contrato novo. | O mesmo ciclo. Área marcada como sensível passa por revisão independente. |
+| **G** | Módulo novo, várias áreas ou mudança difícil de desfazer. | Mapa do código por subagentes, desenho, tarefas em paralelo e revisão independente. |
 
-Para G, o fluxo completo é indicado quando requisitos, implementação e QA precisam de fases próprias. Só TechSpec faz sentido quando a principal dificuldade é arquitetural. Só tasks serve quando contrato e design já estão claros. Em uma execução parcial, o `main.md` pode suprir a exigência de um PRD. A skill `criar-tasks` exige `techspec.md` no workspace. Para usar essa skill no caminho só tasks, reaproveite uma TechSpec existente. Se o design está registrado apenas no contrato, use o formato nativo de tarefas do SDD. O modo `sem pipeline` usa o fluxo do SDD e os artefatos nativos adequados.
+Na demanda grande, requisitos, projeto técnico e tarefas ficam num documento só, o `main.md` da SPEC.
 
-- **Autônomo.** Depois das escolhas iniciais, a sessão registra planos e listas no journal e avança pelas fases autorizadas, respeitando as permissões do Claude Code.
-- **Com gates.** A sessão espera aprovação após o PRD, após a TechSpec, após a lista de tasks e antes de cada execução de task. Esse modo é o padrão quando não há escolha registrada.
+### No Codex
 
-Em ambos os modos, mudanças nos critérios ou no escopo e o encerramento dependem de decisão humana. O agente registra a escolha na ativação ou como decisão no journal e usa a fase pendente para chamar a skill correspondente. Os hooks fornecem o contexto e o workspace. O `specctl` executa comandos e valida artefatos. A execução das skills ocorre dentro da sessão do Claude.
+Na primeira vez, o Codex pede que você marque o projeto como confiável e aprove os hooks, em `/hooks`. Sem os hooks o ciclo funciona, mas o seu pedido não entra sozinho na SPEC. Se o kit mudar um hook, ele pede a aprovação de novo.
 
-### Skills incorporadas na v4.1
+## O que fica no projeto
 
-A v4.1 incorpora as oito skills listadas abaixo com crédito a **Pablo Hadler**, que autorizou sua publicação no kit. [Pablo Hadler no GitHub (`@pmhg`)](https://github.com/pmhg) · [Pablo Hadler no LinkedIn](https://www.linkedin.com/in/pablo-hadler-650a5223/)
-
-A v4.1 inclui também os templates e as referências dessas skills e um subagente `task-reviewer` para revisão por tarefa.
-
-| Skill | Quando a sessão a usa | Resultado |
-| --- | --- | --- |
-| [`/cria-prd`](spec-system-init/templates/skills/cria-prd/SKILL.md) | Requisitos do pipeline completo. | `prd.md` com requisitos funcionais numerados `RF-N`. |
-| [`/cria-techspec`](spec-system-init/templates/skills/cria-techspec/SKILL.md) | Projeto técnico no fluxo completo ou quando a arquitetura justifica essa fase isolada. | `techspec.md` com desenho, decisões, riscos e estratégia de testes. |
-| [`/criar-tasks`](spec-system-init/templates/skills/criar-tasks/SKILL.md) | Decomposição de requisitos e desenho em entregas com testes. | `tasks.md` e arquivos `NN_task.md`. |
-| [`/executar-task`](spec-system-init/templates/skills/executar-task/SKILL.md) | Execução de uma tarefa identificada da lista. | Implementação, execução de testes e acionamento da revisão por tarefa. |
-| [`/task-review`](spec-system-init/templates/skills/task-review/SKILL.md) | Revisão de uma tarefa executada, normalmente via `task-reviewer` quando disponível. | Artefato `NN_task_review.md` com achados e veredito. |
-| [`/executar-review`](spec-system-init/templates/skills/executar-review/SKILL.md) | Revisão do conjunto da implementação, incluindo o diff da branch e mudanças de trabalho no escopo. | `review-report.md`. |
-| [`/executar-qa`](spec-system-init/templates/skills/executar-qa/SKILL.md) | Validação funcional, visual e de acessibilidade quando o plano exigir QA. | `qa-report.md`, evidências e `bugs.md` com os problemas encontrados. |
-| [`/executar-bugfix`](spec-system-init/templates/skills/executar-bugfix/SKILL.md) | Bugs registrados no QA que precisam de correção. | Correções, testes de regressão, atualização de `bugs.md` e `bugfix-report.md`. |
-
-`executar-task` exige revisão antes de marcar a tarefa concluída. O agente corrige e repete a revisão em até três ciclos, depois escala os achados persistentes. No QA, um bug corrigido volta a ser testado antes de ser marcado `Verificado`. A skill de QA usa Playwright MCP quando disponível. Quando faltar essa integração, o fluxo prevê registrar a limitação e sugerir a suíte E2E do projeto ou verificação manual. A TechSpec pode usar Context7 MCP e recorrer à documentação técnica na web. O setup do kit copia as skills e o subagente para o projeto. Ferramentas MCP são configuradas à parte. [Configuração de MCP no Claude Code](https://code.claude.com/docs/en/mcp)
-
-### Onde o pipeline grava os artefatos
-
-| `interop` no manifesto | Comportamento |
+| Caminho | Função |
 | --- | --- |
-| `inline` | Padrão do inicializador com a cópia local das skills. Com uma SPEC ativa, a cápsula informa o caminho `docs/active/SPEC-.../` para todas as leituras e escritas do pipeline. Seus artefatos acompanham a SPEC no arquivamento. |
-| `external` | Usa o workspace declarado `tasks/prd-<slug>/`. Antes do fechamento, `specctl adopt-workspace <id>` copia os artefatos para a SPEC e preserva o workspace original. |
-| `none` | Usa o fluxo SDD sem executar o pipeline integrado. |
+| `docs/features/<area>.md` | A memória: regras em vigor, decisões, armadilhas e caminhos rejeitados. |
+| `docs/INDEX.md` | Uma linha por área, gerada pela ferramenta. |
+| `docs/active/<SPEC>/` | A SPEC aberta: `main.md`, com pedido, contrato, desenho e tarefas, e `journal.md`, com o que aconteceu e por quê. |
+| `docs/future/`, `docs/archive/`, `docs/discard/` | Demandas guardadas, SPECs fechadas e descartadas. |
+| `docs/.spec-system.json` | Comandos de teste e ajustes. |
+| `scripts/specctl.mjs` | A ferramenta. |
+| `CLAUDE.md` e `.claude/` | Processo, comandos, revisor e hooks do Claude Code. |
+| `AGENTS.md`, `.agents/` e `.codex/` | O mesmo, para o Codex. |
 
-As skills aplicam as regras de interop quando encontram **ambos** `docs/.spec-system.json` e `docs/RULES.md`. Nesse contexto, elas usam os comandos do manifesto, consultam o contrato e o journal antes de pedir esclarecimentos e devolvem decisões e resultados ao journal. Cada artefato mantém seu próprio nível de progresso. Uma tarefa concluída fica em `tasks.md`, a fase no `SNAPSHOT` e o aceite em `main.md`.
+## Ajustes
 
-## Arquivos, hooks e verificações
+Ficam em `docs/.spec-system.json`.
 
-| Caminho no projeto instalado | Função |
+| Chave | Efeito |
 | --- | --- |
-| `docs/.spec-system.json` | Schema, revisão, política, equipe, interop e comandos do projeto. |
-| `CLAUDE.md`, `AGENTS.md`, `docs/RULES.md` e `docs/rules/` | Pontos de entrada, regras centrais e guias situacionais. Preserve conteúdo do projeto no bloco delimitado dos entrypoints gerados. |
-| `docs/{future,active,archive,discard}/` | Estados do ciclo de vida. Cada SPEC ativa tem `main.md` e `journal.md`. A arquivada tem o resumo `digest.md`. |
-| `docs/features/`, `docs/TAXONOMY.md`, `docs/ARCHITECTURE.md`, `docs/CONSTITUTION.md` | Contexto duradouro por área, vocabulário, mapa da arquitetura e princípios do projeto. |
-| `docs/claims/`, `docs/programs/`, `docs/ROADMAP.md` | Trabalho em andamento, dependências entre SPECs e priorização humana das SPECs avulsas. |
-| `docs/INDEX.md`, `docs/ARCHIVE-INDEX.md`, `docs/PROGRAMS.md`, `docs/DEFERRED.md` | Índices regenerados por `specctl index`. |
-| `scripts/specctl.mjs`, `.claude/settings.json`, `.claude/commands/spec.md` | CLI, configuração dos hooks e comando interativo `/spec`. |
+| `comandos` | Como rodar a suíte, um teste só, tipos e lint. |
+| `areas_sensiveis` | Áreas em que toda SPEC média passa por revisão independente. |
+| `aprovacao: "usuario"` | O contrato espera o seu ok antes do código, nos portes M e G. |
+| `commit: "manual"` | O commit do fechamento fica com você. |
+| `desafio: {"segundos": 0}` | Desliga a quebra proposital do código. |
+| `tempo_limite_min` | Quanto um comando de teste pode demorar antes de ser interrompido. O padrão é 20. |
+| `provas_lentas` | Testes que só correm na suíte completa. |
 
-No início ou na retomada, `brief` informa a SPEC ativa, o estado do trabalho e o que ler em seguida. Em cada prompt, `capsule` entrega data, SPEC ativa e modo de workspace. Os hooks de leitura e escrita limitam operações previstas pelo protocolo. Os hooks após edições verificam carimbos e padrões de segredo. Há também verificações na compactação e ao encerrar uma resposta. Esses controles cobrem as ferramentas e os eventos configurados em `.claude/settings.json`. `lint`, `audit` e o workflow de CI verificam o conteúdo versionado.
+## Comandos da ferramenta
+
+`node scripts/specctl.mjs <comando>`. Use `ajuda <comando>` para ver o formato e o que cada um confere.
+
+| Comando | Para |
+| --- | --- |
+| `status` | Ver onde a SPEC parou e o próximo passo. |
+| `contexto <área>` ou `contexto "<assunto>"` | Ler as regras de uma área, ou o que já se escreveu sobre um assunto. |
+| `buscar <palavras>` | Achar qualquer coisa em `docs/`, com arquivo e linhas. |
+| `porque <area/regra>` | Saber de onde uma regra veio e o que cada SPEC registrou sobre ela. |
+| `anotar "decisão: <o quê, e por quê>"` | Guardar no journal o que explica o caminho. |
+| `guardar <nome>` | Anotar uma demanda para depois. |
+| `adiar <regra> --cita "<frase>"` | Tirar algo do contrato, com a palavra do usuário. |
+| `avisar` | Anunciar a SPEC na branch principal, para quem trabalha em outro clone. |
+| `pausar` e `descartar` | Parar uma SPEC, guardando o que se aprendeu. |
+| `lint` | Conferir a memória: formato, índice e dependências. |
+
+## Migração das versões anteriores
+
+A migração tem duas partes:
+
+1. **`migrar.mjs`** faz a parte mecânica: cada item de memória vira regra, decisão ou armadilha com chave, e as SPECs encerradas continuam no lugar e continuam sendo lidas. O script não grava em pasta com mudança pendente e não faz commit.
+2. **`reescrever.mjs`** conduz a segunda parte, com subagentes: divide as áreas em lotes, transforma o texto corrido em regras com prova, aponta repetidas e suspeitas e só então grava. É o que deixa a memória como se tivesse nascido na v5.
+
+O passo a passo, incluindo SPEC que estava no meio do desenvolvimento e branch antiga que chega depois, está no [SKILL.md](spec-system-init/SKILL.md).
+
+A v5 não usa as skills do pipeline da v4.1 nem o agente `task-reviewer`: o ciclo dela já cobre esse trabalho.
+
+## Mexer no kit
+
+Os testes não precisam de instalação. Cada um monta um projeto descartável, com Git de verdade.
 
 ```sh
-node scripts/specctl.mjs lint --strict
-node scripts/specctl.mjs audit
-node scripts/specctl.mjs audit --deps
-node scripts/specctl.mjs next
+cd spec-system-init/testes
+node --test
 ```
 
-Para outras CLIs, `AGENTS.md` orienta executar `brief` na abertura da sessão e `lint` e `audit` antes do PR. Use frases como `inicie uma spec: <demanda>` ou `feche a spec` quando `/spec` não estiver disponível. O mecanismo de verificação continua acessível pela CLI Node e pelo CI.
+## Autoria
+
+**Danilo Pimentel** criou e mantém o kit: o ciclo de vida das SPECs, os mecanismos de verificação e a CLI `specctl.mjs`.
 
 ## Referência do pacote
 
-- [Skill de instalação, merge, migração e brownfield](spec-system-init/SKILL.md)
-- [Ciclo de vida, aprovação e fechamento](spec-system-init/templates/rules/lifecycle.md)
-- [Regras de interop](spec-system-init/templates/rules/interop.md)
-- [Comando `/spec`](spec-system-init/templates/commands/spec.md)
+- [Skill de instalação, atualização e migração](spec-system-init/SKILL.md)
+- [O processo, como o modelo o lê no projeto](spec-system-init/templates/CLAUDE.bloco.md)
+- [Skill `/spec`](spec-system-init/templates/skills/spec/MODELO.md)
+- [Revisor independente](spec-system-init/templates/agents/spec-revisor.md)
 - [CLI `specctl.mjs`](spec-system-init/templates/scripts/specctl.mjs)
