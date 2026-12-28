@@ -743,7 +743,7 @@ function main([command, ...rest]) {
   const project = openProject(root);
   if (command === 'montar') {
     const result = assemble(root, { dry: options.ver });
-    const lint = options.ver ? null : spawnSync(process.execPath, [project.at('scripts/specctl.mjs'), 'lint', '--corrigir'], { cwd: root, encoding: 'utf8' });
+    const lint = options.ver ? null : spawnSync(process.execPath, [project.at('scripts/specctl.mjs'), 'lint', '--fix'], { cwd: root, encoding: 'utf8' });
     if (lint?.status) process.exitCode = 1;
     return [
       `${options.ver ? 'montaria' : 'montado'}: ${plural(result.areas, 'área', 'áreas')} em ${plural(result.files, 'arquivo', 'arquivos')}, ${plural(result.rules, 'regra', 'regras')}, ${result.proven} com prova`,

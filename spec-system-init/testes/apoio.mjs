@@ -87,10 +87,10 @@ function handle(base, root, installed) {
     },
     sdd: (args, input, env) => run(process.execPath, [path.join(root, 'scripts/specctl.mjs'), ...args], { cwd: root, input, env }),
     async spec(args = [], contract) {
-      const opened = await this.sdd(['abrir', ...(args.length ? args : ['Limite novo', '--porte', 'P', '--areas', 'pedidos'])]);
+      const opened = await this.sdd(['open', ...(args.length ? args : ['Limite novo', '--size', 'P', '--areas', 'pedidos'])]);
       if (opened.code !== 0) throw new Error(opened.out);
       if (contract) {
-        const sealed = await this.sdd(['contrato', '-'], contract);
+        const sealed = await this.sdd(['contract', '-'], contract);
         if (sealed.code !== 0) throw new Error(sealed.out);
       }
       return this.list('docs/active')[0];

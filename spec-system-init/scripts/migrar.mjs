@@ -296,6 +296,16 @@ export function readPrinciples(text) {
     });
 }
 
+/** O programa tem algo além da lista de SPECs com as dependências delas (objetivo, decisões, observação numa linha)? */
+export const programSaysMore = (text) => withoutComments(normalize(text)).split('\n').some((line) => {
+  if (!line.trim() || /^(?:# |---|\*\*Owner(?::\*\*|\*\*:))/.test(line)) return false;
+  const needs = /^- (?:[\w.-]+:)?SPEC-\d{8}-\d{4}[\w-]*\s*\|\s*depende de:\s*(.+)$/.exec(line)?.[1];
+  return !needs || needs.split(',').some((item) => !/^(?:[—–-]|(?:[\w.-]+:)?SPEC-\d{8}-\d{4}[\w-]*)$/.test(item.trim()));
+});
+
+/** O roadmap tem algo além da ordem das SPECs: um motivo, um prazo, um item sem SPEC? */
+export const roadmapSaysMore = (text) => withoutComments(normalize(text)).split('\n').some((line) => line.trim() && !/^(?:#|>|---|\s*(?:\d+[.)]|[-*])\s*SPEC-\d{8}-\d{4}[\w-]*\s*$)/.test(line));
+
 /** Mapa região → área da v4, e os fluxos que cruzam regiões. */
 export function readArchitecture(text) {
   const map = [];
@@ -563,7 +573,24 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   };
   const depends = new Map();
   const elsewhere = new Map();
-  for (const file of walk('docs/programs').filter((name) => name.endsWith('.md'))) {
+  // Ordem e dependências vão para cada demanda. O que mais estiver escrito é do projeto, e o arquivo fica inteiro como referência.
+  const planned = walk('docs/programs').filter((name) => name.endsWith('.md'));
+  const spoken = [...planned.filter((file) => programSaysMore(read(file))), ...(roadmapSaysMore(read('docs/ROADMAP.md')) ? ['docs/ROADMAP.md'] : [])];
+  for (const file of spoken) {
+    const place = file === 'docs/ROADMAP.md' ? 'docs/guides/roadmap.md' : `docs/guides/programas/${file.slice('docs/programs/'.length)}`;
+    moved.set(file, exists(place) ? place.replace(/\.md$/, '-v4.md') : place);
+  }
+  const kept = spoken.map((file) => moved.get(file));
+  for (const file of spoken) {
+    const place = moved.get(file);
+    // Link para arquivo que sai nesta migração não abre mais nada: fica só o texto dele.
+    const text = rebase(read(file), file, place, moved, exists).replace(/\[([^\]]+)\]\(([^)#\s]+)[^)]*\)/g, (whole, label, href) => {
+      const target = path.posix.join(path.posix.dirname(place), href);
+      return OLD_FILES.includes(target) || target.startsWith('docs/programs/') ? label : whole;
+    });
+    writes.set(place, `${text.trimEnd()}\n\n> Da versão antiga. A ordem e as dependências que valem agora estão em cada demanda de docs/future.\n`);
+  }
+  for (const file of planned) {
     for (const line of read(file).split('\n')) {
       const match = /^- (?:([\w.-]+):)?(SPEC-\d{8}-\d{4}[\w-]*)\s*\|\s*depende de:\s*(.+)$/.exec(line);
       if (!match) continue;
@@ -611,13 +638,18 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   const users = gone.length ? git('grep', '-lF', ...gone.flatMap((name) => ['-e', name]), '--', ':!docs', ...gone.map((name) => `:!scripts/${name}`), ':!CLAUDE.md', ':!AGENTS.md').stdout.split('\n').filter(Boolean) : [];
   if (users.length) notes.push(`${gone.join(', ')} saíram de scripts/, e ainda são citados em: ${users.join(', ')}. No lugar deles, a v5 usa "node scripts/specctl.mjs lint"`);
 
-  removals.push(...OLD_FILES.filter(exists), ...OLD_RULES.map((name) => `docs/rules/${name}.md`).filter(exists), ...['docs/programs'].filter(exists));
+  const others = walk('docs/programs').filter((file) => !/(?:\.md|\/\.gitkeep)$/.test(file));
+  const programs = !exists('docs/programs') ? [] : others.length ? walk('docs/programs').filter((file) => file.endsWith('.md')) : ['docs/programs'];
+  if (kept.length) notes.push(`o que os programas e o roadmap diziam além da lista de SPECs foi para ${kept.join(', ')}. O que ainda manda em alguma demanda, leve para ela em docs/future`);
+  if (others.length) notes.push(`não são MD e ficaram onde estavam: ${others.join(', ')}`);
+  removals.push(...OLD_FILES.filter(exists), ...OLD_RULES.map((name) => `docs/rules/${name}.md`).filter(exists), ...programs);
   // O aviso de uma SPEC que está em outra branch continua valendo na v5; os outros descrevem o que já acabou ou está aqui.
+  // Na v4 a pasta dela seguia em docs/future da principal até o merge: estar lá não quer dizer que está parada.
   if (exists('docs/claims')) {
-    const here = (id) => ['active', 'future', 'archive', 'discard'].some((phase) => exists(`docs/${phase}/${id}`));
+    const here = (id) => ['active', 'archive', 'discard'].some((phase) => exists(`docs/${phase}/${id}`));
     const [flying, over] = [true, false].map((keep) => fs.readdirSync(at('docs/claims')).filter((name) => (/^SPEC-.*\.md$/.test(name) && !here(name.slice(0, -3))) === keep));
     removals.push(...(flying.length ? over.map((name) => `docs/claims/${name}`) : ['docs/claims']));
-    if (flying.length) notes.push(`em desenvolvimento em outra branch, com o aviso mantido em docs/claims: ${flying.map((name) => name.slice(0, -3)).join(', ')}`);
+    if (flying.length) notes.push(`em desenvolvimento em outra branch, com o aviso mantido em docs/claims: ${flying.map((name) => name.slice(0, -3)).join(', ')}. Alguma já parou? Apague o aviso dela, e a demanda volta a ficar livre`);
   }
   if (exists('docs/ARCHITECTURE.md')) {
     if (architecture.loose.length) notes.push('docs/ARCHITECTURE.md ficou: além do mapa, tem texto seu. O mapa já foi para as áreas');

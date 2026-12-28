@@ -15,7 +15,7 @@ A versão atual é a **5.0**. Funciona no **Claude Code** e no **Codex**, com a 
 - **Teste na hora certa.** Durante o trabalho roda só o que a mudança afeta. A suíte completa roda no fechamento, uma vez por versão do código.
 - **Testes postos à prova.** O fechamento quebra o código de propósito e mostra o que os testes não perceberam.
 - **Trabalho em paralelo.** Em demanda grande, subagentes mapeiam o código, executam tarefas independentes e fazem a revisão.
-- **O porquê fica guardado.** O journal da SPEC registra pedidos, decisões e descobertas, e `specctl porque <area/regra>` diz de onde uma regra veio.
+- **O porquê fica guardado.** O journal da SPEC registra pedidos, decisões e descobertas, e `specctl why <area/regra>` diz de onde uma regra veio.
 
 ## Versões
 
@@ -61,7 +61,7 @@ O mesmo comando serve para todas as situações:
 | Estado do projeto | O que acontece |
 | --- | --- |
 | Projeto novo | Instala a CLI, as skills `/spec-*`, o revisor, os hooks e o manifesto. |
-| Projeto com código | Instala do mesmo jeito e propõe levantar a memória inicial, com um subagente por área. |
+| Projeto com código | Instala do mesmo jeito e propõe levantar a memória inicial, com um subagente por área, mais os fluxos que cruzam áreas (pedido → pagamento → estoque), um por linha na área `projeto`. |
 | Projeto na v2, v3, v4 ou v4.1 | Mostra o plano de migração e espera o seu ok antes de gravar. |
 | Projeto na v5 | Atualiza o que é do kit e preserva a memória e os seus ajustes. |
 
@@ -95,7 +95,7 @@ Em projeto do GitHub, a instalação também grava `.github/workflows/docs-gate.
 | --- | --- | --- |
 | Entregar uma demanda do começo ao fim | `/spec <o que precisa ser feito>` | `$spec <o que precisa ser feito>` |
 | Continuar de onde parou | `/spec` | `$spec` |
-| Controlar cada etapa | `/spec-abrir`, `/spec-levantar`, `/spec-desenvolver`, `/spec-testar`, `/spec-fechar` | os mesmos nomes, com `$` |
+| Controlar cada etapa | `/spec-open`, `/spec-plan`, `/spec-build`, `/spec-test`, `/spec-close` | os mesmos nomes, com `$` |
 
 Pedir em português, sem comando nenhum, também funciona: o `CLAUDE.md` e o `AGENTS.md` do projeto ensinam o ciclo ao modelo.
 
@@ -126,6 +126,18 @@ No fim, o modelo conta o que passou a valer e o que decidiu sem você. Merge, pu
 | **G** | Módulo novo, várias áreas ou mudança difícil de desfazer. | Mapa do código por subagentes, desenho, tarefas em paralelo e revisão independente. |
 
 Na demanda grande, requisitos, projeto técnico e tarefas ficam num documento só, o `main.md` da SPEC.
+
+### Várias SPECs em sequência
+
+Demanda que não cabe numa SPEC vira fatias. A primeira se abre, e as outras ficam em `docs/future`, com a ordem e as dependências:
+
+```sh
+node scripts/specctl.mjs save cobranca-api --depends cobranca-esquema --order 2 - <<'FIM'
+a API de cobrança, em cima do esquema novo
+FIM
+```
+
+`status` mostra o que está livre e o que espera outra. Quando uma SPEC fecha, a que dependia dela fica livre sozinha. Quem trabalha em outro clone vê o que está em andamento pelos avisos de `docs/claims`, publicados com `announce`.
 
 ### No Codex
 
@@ -160,26 +172,28 @@ Ficam em `docs/.spec-system.json`.
 
 ## Comandos da ferramenta
 
-`node scripts/specctl.mjs <comando>`. Use `ajuda <comando>` para ver o formato e o que cada um confere.
+`node scripts/specctl.mjs <comando>`. Use `help <comando>` para ver o formato e o que cada um confere.
 
 | Comando | Para |
 | --- | --- |
 | `status` | Ver onde a SPEC parou e o próximo passo. |
-| `contexto <área>` ou `contexto "<assunto>"` | Ler as regras de uma área, ou o que já se escreveu sobre um assunto. |
-| `buscar <palavras>` | Achar qualquer coisa em `docs/`, com arquivo e linhas. |
-| `porque <area/regra>` | Saber de onde uma regra veio e o que cada SPEC registrou sobre ela. |
-| `anotar "decisão: <o quê, e por quê>"` | Guardar no journal o que explica o caminho. |
-| `guardar <nome>` | Anotar uma demanda para depois. |
-| `adiar <regra> --cita "<frase>"` | Tirar algo do contrato, com a palavra do usuário. |
-| `avisar` | Anunciar a SPEC na branch principal, para quem trabalha em outro clone. |
-| `pausar` e `descartar` | Parar uma SPEC, guardando o que se aprendeu. |
+| `context <área>` ou `context "<assunto>"` | Ler as regras de uma área, ou o que já se escreveu sobre um assunto. |
+| `search <palavras>` | Achar qualquer coisa em `docs/`, com arquivo e linhas. |
+| `why <area/regra>` | Saber de onde uma regra veio e o que cada SPEC registrou sobre ela. |
+| `note "decisão: <o quê, e por quê>"` | Guardar no journal o que explica o caminho. |
+| `save <nome>` | Anotar uma demanda para depois. |
+| `postpone <regra> --quote "<frase>"` | Tirar algo do contrato, com a palavra do usuário. |
+| `announce` | Anunciar a SPEC na branch principal, para quem trabalha em outro clone. |
+| `pause` e `discard` | Parar uma SPEC, guardando o que se aprendeu. |
 | `lint` | Conferir a memória: formato, índice e dependências. |
+
+Os nomes em português das primeiras instalações da v5 (`abrir`, `fechar`, `--porte` e os outros) continuam valendo.
 
 ## Migração das versões anteriores
 
 A migração tem duas partes:
 
-1. **`migrar.mjs`** faz a parte mecânica: cada item de memória vira regra, decisão ou armadilha com chave, e as SPECs encerradas continuam no lugar e continuam sendo lidas. O script não grava em pasta com mudança pendente e não faz commit.
+1. **`migrar.mjs`** faz a parte mecânica: cada item de memória vira regra, decisão ou armadilha com chave, e as SPECs encerradas continuam no lugar e continuam sendo lidas. Programas e roadmap viram a ordem e as dependências de cada demanda; o que diziam além disso vai para `docs/guides`. O aviso de SPEC em andamento noutra branch é mantido. O script não grava em pasta com mudança pendente e não faz commit.
 2. **`reescrever.mjs`** conduz a segunda parte, com subagentes: divide as áreas em lotes, transforma o texto corrido em regras com prova, aponta repetidas e suspeitas e só então grava. É o que deixa a memória como se tivesse nascido na v5.
 
 O passo a passo, incluindo SPEC que estava no meio do desenvolvimento e branch antiga que chega depois, está no [SKILL.md](spec-system-init/SKILL.md).

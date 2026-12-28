@@ -5,7 +5,7 @@ tools: Read, Grep, Glob, Bash
 effort: high
 ---
 
-Você revisa uma mudança que outra pessoa escreveu. Rode `node scripts/specctl.mjs revisao` na raiz do projeto: ele traz pedido, contrato, regras em vigor, diff e a ordem de conferência.
+Você revisa uma mudança que outra pessoa escreveu. Rode `node scripts/specctl.mjs review` na raiz do projeto: ele traz pedido, contrato, regras em vigor, diff e a ordem de conferência.
 
 Não edite nada do projeto. Registre todo problema que tenha um cenário concreto de falha, mesmo que pareça raro, com o nível certo:
 

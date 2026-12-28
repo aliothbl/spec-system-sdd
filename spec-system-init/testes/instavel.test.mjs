@@ -18,12 +18,12 @@ describe('teste instável', { concurrency: 5 }, () => {
     async (p) => {
       const id = await pronta(p);
       p.write('.git/ruim', '');
-      const early = await p.sdd(['fechar', '--instavel', 'ainda nem sei qual é']);
+      const early = await p.sdd(['close', '--flaky', 'ainda nem sei qual é']);
       assert.equal(early.code, 1, early.out);
-      has(early.out, 'suíte completa: FALHOU', 'passou sozinho e já existia antes desta SPEC: test/instavel.test.js', 'fechar --instavel "<por quê>"');
+      has(early.out, 'suíte completa: FALHOU', 'passou sozinho e já existia antes desta SPEC: test/instavel.test.js', 'close --flaky "<por quê>"');
       lacks(early.out, 'Resolva tudo');
       p.write('.git/ruim', '');
-      const { code, out } = await p.sdd(['fechar', '--instavel', 'a mudança não toca no arquivo que ele usa']);
+      const { code, out } = await p.sdd(['close', '--flaky', 'a mudança não toca no arquivo que ele usa']);
       assert.equal(code, 0, out);
       has(out, 'já passou neste mesmo código', 'teste instável do projeto, que vale consertar à parte: test/instavel.test.js');
       assert.ok(p.has('.git/ruim'), 'a suíte rodou de novo');
@@ -37,9 +37,9 @@ describe('teste instável', { concurrency: 5 }, () => {
     async (p) => {
       await pronta(p);
       p.write('.git/ruim', '');
-      assert.equal((await p.sdd(['fechar'])).code, 1);
+      assert.equal((await p.sdd(['close'])).code, 1);
       p.patch('src/frete.js', '50', '51');
-      const { code, out } = await p.sdd(['fechar', '--instavel', 'nada a ver']);
+      const { code, out } = await p.sdd(['close', '--flaky', 'nada a ver']);
       assert.equal(code, 1);
       has(out, 'frete.test.js', 'falhou de novo');
     },
@@ -51,7 +51,7 @@ describe('teste instável', { concurrency: 5 }, () => {
     async (p) => {
       await p.spec();
       p.write('.git/ruim', '');
-      const { code, out } = await p.sdd(['testar', 'test/instavel.test.js']);
+      const { code, out } = await p.sdd(['test', 'test/instavel.test.js']);
       assert.equal(code, 0, out);
       has(out, 'não gaste tempo com ele agora');
     },
@@ -62,19 +62,19 @@ describe('teste instável', { concurrency: 5 }, () => {
     await pronta(p);
     p.write('test/novo.test.js', instavel('ruim'));
     p.write('.git/ruim', '');
-    const { code, out } = await p.sdd(['testar']);
+    const { code, out } = await p.sdd(['test']);
     assert.equal(code, 1, out);
     has(out, 'É instável e é desta SPEC, então conserte', 'test/novo.test.js');
-    lacks(out, '--instavel');
+    lacks(out, '--flaky');
   });
 
   caso('falha de verdade falha de novo sozinha, e prende', async (p) => {
     await pronta(p);
     p.patch('src/frete.js', '50', '51');
-    const { code, out } = await p.sdd(['fechar']);
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 1);
     has(out, 'falhou de novo', 'não é acaso', 'Resolva tudo');
-    lacks(out, '--instavel');
+    lacks(out, '--flaky');
   });
 
   caso('Rust: roda de novo só o teste que falhou, no alvo dele, com as opções do projeto', async (p) => {
@@ -85,12 +85,12 @@ describe('teste instável', { concurrency: 5 }, () => {
     await p.git('add', '-A');
     await p.git('commit', '-qm', 'rust');
     await pronta(p);
-    const { out } = await p.sdd(['testar', '--tudo']);
+    const { out } = await p.sdd(['test', '--all']);
     has(p.read('.git/chamadas'), 'tudo\n--jobs 4 -p loja-nucleo --lib -- --exact prazo::tests::vence\n');
-    has(out, 'já existia antes desta SPEC: prazo::tests::vence', '--instavel');
+    has(out, 'já existia antes desta SPEC: prazo::tests::vence', '--flaky');
     // Formato errado na mesma saída: não há só o teste para explicar a falha.
     p.patch('eco.mjs', "else {\n", "else {\n  console.log('Diff in crates/nucleo/src/prazo.rs:3:');\n");
-    lacks((await p.sdd(['testar', '--tudo', '--de-novo'])).out, 'instável');
+    lacks((await p.sdd(['test', '--all', '--again'])).out, 'instável');
   });
 
   caso('no fechamento, o que só importa o código mudado roda uma vez, na suíte', async (p) => {
@@ -99,7 +99,7 @@ describe('teste instável', { concurrency: 5 }, () => {
     await p.git('commit', '-qm', 'conta');
     await pronta(p);
     p.patch('src/pedidos.js', 'LIMITE = 3', 'LIMITE = 4');
-    const { code, out } = await p.sdd(['fechar']);
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 0, out);
     assert.equal(p.read('.git/contagem').length, 1);
   });

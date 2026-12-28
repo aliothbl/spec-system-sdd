@@ -52,37 +52,37 @@ describe('trechos de um MD', () => {
 
 describe('leitura do que já foi escrito', { concurrency: 4 }, () => {
   caso('área em texto corrido mostra o trecho que fala do assunto, com as linhas, e só o nome do resto', async (p) => {
-    const { code, out } = await p.sdd(['contexto', 'taxa', 'da', 'transportadora', 'por', 'peso']);
+    const { code, out } = await p.sdd(['context', 'taxa', 'da', 'transportadora', 'por', 'peso']);
     assert.equal(code, 0, out);
     has(out, '## entrega: Como o pedido chega', '[Taxa por peso, linhas 11-13]', 'cobra taxa fixa de 50 reais por volume', '"Painel" (15-');
     lacks(out, 'fontes e colunas');
     assert.ok(out.length < 6000, `${out.length} caracteres`);
     // Pelo nome, sem assunto: o mapa das seções, para abrir só a que interessa.
-    const map = (await p.sdd(['contexto', 'entrega'])).out;
+    const map = (await p.sdd(['context', 'entrega'])).out;
     has(map, 'texto corrido, por linha em docs/features/entrega/main.md: "Situação" (7-9), "Taxa por peso" (11-13), "Painel" (15-');
     lacks(map, 'fontes e colunas', 'já escrito sobre isto');
   }, PROJETO_ANTIGO);
 
   caso('abrir aponta a SPEC encerrada e a demanda guardada do mesmo assunto, sem trazer o que não tem a ver', async (p) => {
-    const { code, out } = await p.sdd(['abrir', 'Taxa da transportadora', '--porte', 'P', '--areas', 'entrega', '-'], 'a taxa da transportadora por peso do volume muda para 60 reais');
+    const { code, out } = await p.sdd(['open', 'Taxa da transportadora', '--size', 'P', '--areas', 'entrega', '-'], 'a taxa da transportadora por peso do volume muda para 60 reais');
     assert.equal(code, 0, out);
     has(out, `- ${ANTIGA}: Cobrar taxa da transportadora pelo peso do volume. Depois vem o resto.`, /main\.md:\d+-\d+ "(?:Decisão|Objetivo)"/, 'memory.md:3-5 "Tentativas"', '- docs/future/taxa-por-regiao.md: Taxa por região', /trechos: linhas \d+-\d+ "Taxa por região"/);
     lacks(out, 'tema-escuro', 'fontes e colunas');
   }, PROJETO_ANTIGO);
 
   caso('buscar dá arquivo e linhas em qualquer canto de docs/, e nome de função ganha de palavra parecida', async (p) => {
-    const first = async (...terms) => (await p.sdd(['buscar', ...terms])).out.split('\n')[0];
+    const first = async (...terms) => (await p.sdd(['search', ...terms])).out.split('\n')[0];
     has(await first('calcularTaxaTransportadora'), `- ${ANTIGA}/memory.md:3-5 "Tentativas": A função`);
     has(await first('contrato', 'vence'), '- docs/guias/transportadora.md:1-3 "Guia": O contrato com a transportadora vence em março.');
     has(await first('pesado', 'custa', 'mais'), 'regra frete/');
-    has((await p.sdd(['buscar', 'zebra'])).out, 'nada encontrado');
+    has((await p.sdd(['search', 'zebra'])).out, 'nada encontrado');
   }, PROJETO_ANTIGO);
 
   caso('o fechamento grava na área onde ela está, e o índice aponta para lá', async (p) => {
-    await p.spec(['Taxa nova', '--porte', 'P', '--areas', 'entrega'], 'nova entrega/taxa-60: acima de 10 kg a taxa é 60 reais por volume\n');
+    await p.spec(['Taxa nova', '--size', 'P', '--areas', 'entrega'], 'nova entrega/taxa-60: acima de 10 kg a taxa é 60 reais por volume\n');
     p.write('src/taxa.js', 'export const TAXA = 60;\n');
     p.prove('entrega/taxa-60');
-    const { code, out } = await p.sdd(['fechar']);
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 0, out);
     has(p.read('docs/features/entrega/main.md'), '- **taxa-60** — acima de 10 kg a taxa é 60 reais por volume', '## Taxa por peso', 'Em produção desde janeiro.');
     assert.equal(p.has('docs/features/entrega.md'), false);
@@ -92,8 +92,8 @@ describe('leitura do que já foi escrito', { concurrency: 4 }, () => {
   caso('projeto novo, com pouca coisa arquivada: SPEC de outro assunto não aparece', async (p) => {
     await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');
-    assert.equal((await p.sdd(['fechar'])).code, 0);
-    const { out } = await p.sdd(['contexto', 'transportadora', 'frete', 'expresso']);
+    assert.equal((await p.sdd(['close'])).code, 0);
+    const { out } = await p.sdd(['context', 'transportadora', 'frete', 'expresso']);
     lacks(out, 'já escrito sobre isto');
   });
 });
@@ -102,24 +102,24 @@ describe('mapa do código', { concurrency: 4 }, () => {
   const MAPA = '# Pedidos\n\n## Onde a mudança entra\n\n`src/pedidos.js:2`, em `total(itens)`: soma preço vezes quantidade.\n\n## Frete\n\n`src/frete.js:1` não é chamado daqui.\n';
 
   caso('o pedido do leitor traz a demanda e os arquivos com o tamanho; o mapa guardado aparece no status', async (p) => {
-    await p.sdd(['abrir', 'Limite novo', '--porte', 'M', '--areas', 'pedidos', '-'], 'o pedido passa a ter no máximo 5 itens');
+    await p.sdd(['open', 'Limite novo', '--size', 'M', '--areas', 'pedidos', '-'], 'o pedido passa a ter no máximo 5 itens');
     const id = p.list('docs/active')[0];
-    const ordered = await p.sdd(['mapa', 'pedidos', '--ler', 'src/pedidos.js,src']);
+    const ordered = await p.sdd(['map', 'pedidos', '--read', 'src/pedidos.js,src']);
     assert.equal(ordered.code, 0, ordered.out);
-    has(ordered.out, `# Mapa de pedidos, para ${id}: Limite novo`, 'o pedido passa a ter no máximo 5 itens', 'Leia: src/pedidos.js (3 linhas), src/.', "mapa pedidos - <<'FIM'", 'De arquivo fora da lista, diga com `grep` quem usa o quê e onde, sem abrir');
-    has((await p.sdd(['mapa', 'pedidos', '--ler', 'src/nada.js'])).out, 'não existe: src/nada.js');
-    has((await p.sdd(['mapa', 'pedidos'])).out, 'não há mapa "pedidos"');
-    const saved = await p.sdd(['mapa', 'pedidos', '-'], MAPA);
+    has(ordered.out, `# Mapa de pedidos, para ${id}: Limite novo`, 'o pedido passa a ter no máximo 5 itens', 'Leia: src/pedidos.js (3 linhas), src/.', "map pedidos - <<'FIM'", 'De arquivo fora da lista, diga com `grep` quem usa o quê e onde, sem abrir');
+    has((await p.sdd(['map', 'pedidos', '--read', 'src/nada.js'])).out, 'não existe: src/nada.js');
+    has((await p.sdd(['map', 'pedidos'])).out, 'não há mapa "pedidos"');
+    const saved = await p.sdd(['map', 'pedidos', '-'], MAPA);
     has(saved.out, `mapa guardado: docs/active/${id}/mapa-pedidos.md (9 linhas)`);
     lacks(saved.out, 'não existe no código');
     has((await p.sdd(['status'])).out, 'mapa do código: pedidos (10 linhas).');
-    has((await p.sdd(['mapa'])).out, '# pedidos (docs/active/', 'soma preço vezes quantidade');
-    assert.equal((await p.sdd(['mapa', 'pedidos'])).out.trim(), MAPA.trim());
+    has((await p.sdd(['map'])).out, '# pedidos (docs/active/', 'soma preço vezes quantidade');
+    assert.equal((await p.sdd(['map', 'pedidos'])).out.trim(), MAPA.trim());
   });
 
   caso('referência que o código desmente é apontada na hora de gravar', async (p) => {
     await p.spec();
-    const { code, out } = await p.sdd(['mapa', 'pedidos', '-'], 'Entra em `src/pedidos.js:2` e em src/pedidos.js:900, e src/total.js:4 ajuda.\n');
+    const { code, out } = await p.sdd(['map', 'pedidos', '-'], 'Entra em `src/pedidos.js:2` e em src/pedidos.js:900, e src/total.js:4 ajuda.\n');
     assert.equal(code, 0);
     has(out, 'confira e grave de novo: src/pedidos.js:900, src/total.js:4\n');
   });
@@ -127,45 +127,45 @@ describe('mapa do código', { concurrency: 4 }, () => {
   caso('vários leitores gravam ao mesmo tempo sem se atropelar', async (p) => {
     await p.spec();
     const names = ['um', 'dois', 'tres', 'quatro'];
-    const results = await Promise.all(names.map((name) => p.sdd(['mapa', name, '-'], `# ${name}\n\nconteúdo do ${name}\n`)));
+    const results = await Promise.all(names.map((name) => p.sdd(['map', name, '-'], `# ${name}\n\nconteúdo do ${name}\n`)));
     assert.ok(results.every(({ code }) => code === 0));
-    const { out } = await p.sdd(['mapa']);
+    const { out } = await p.sdd(['map']);
     has(out, ...names.map((name) => `conteúdo do ${name}`));
   });
 
   caso('quem recebe uma tarefa recebe o que o mapa diz dos arquivos dela, e só isso', async (p) => {
-    await p.sdd(['abrir', 'Limite novo', '--porte', 'M', '--areas', 'pedidos']);
-    await p.sdd(['mapa', 'pedidos', '-'], MAPA);
-    const sealed = await p.sdd(['contrato', '-'], `${NOVA}\n## Tarefas\n- T1 limite | arquivos: src/pedidos.js, test/limite.test.js | regras: pedidos/minimo-um-item\n`);
+    await p.sdd(['open', 'Limite novo', '--size', 'M', '--areas', 'pedidos']);
+    await p.sdd(['map', 'pedidos', '-'], MAPA);
+    const sealed = await p.sdd(['contract', '-'], `${NOVA}\n## Tarefas\n- T1 limite | arquivos: src/pedidos.js, test/limite.test.js | regras: pedidos/minimo-um-item\n`);
     assert.equal(sealed.code, 0, sealed.out);
-    const { out } = await p.sdd(['tarefa', '1']);
+    const { out } = await p.sdd(['task', '1']);
     has(out, 'Mapa do código, de quem já o leu para esta SPEC', '`src/pedidos.js:2`, em `total(itens)`');
     lacks(out, 'não é chamado daqui');
   });
 
   caso('o mapa vai para o arquivo com a SPEC, e a próxima demanda o encontra', async (p) => {
     const id = await p.spec(undefined, NOVA);
-    await p.sdd(['mapa', 'pedidos', '-'], MAPA);
+    await p.sdd(['map', 'pedidos', '-'], MAPA);
     p.prove('pedidos/minimo-um-item');
-    const closed = await p.sdd(['fechar']);
+    const closed = await p.sdd(['close']);
     assert.equal(closed.code, 0, closed.out);
     assert.equal(p.read(`docs/archive/${id}/mapa-pedidos.md`), MAPA);
     assert.equal((await p.git('status', '--porcelain')), '');
-    const { out } = await p.sdd(['abrir', 'Total com desconto', '--porte', 'P', '--areas', 'pedidos', '-'], 'o total soma preço vezes quantidade e tira o desconto');
+    const { out } = await p.sdd(['open', 'Total com desconto', '--size', 'P', '--areas', 'pedidos', '-'], 'o total soma preço vezes quantidade e tira o desconto');
     has(out, `docs/archive/${id}`, 'mapa-pedidos.md:3-5 "Onde a mudança entra"');
   });
 
   caso('descartar guarda o mapa junto', async (p) => {
     const id = await p.spec();
-    await p.sdd(['mapa', 'pedidos', '-'], MAPA);
-    assert.equal((await p.sdd(['descartar', '--motivo', 'o cliente desistiu do limite'])).code, 0);
+    await p.sdd(['map', 'pedidos', '-'], MAPA);
+    assert.equal((await p.sdd(['discard', '--reason', 'o cliente desistiu do limite'])).code, 0);
     assert.equal(p.read(`docs/discard/${id}/mapa-pedidos.md`), MAPA);
   });
 
   const LONGO = `export const linhas = [\n${Array.from({ length: 9_000 }, (_, number) => `  'linha comprida de número ${number} para encher',`).join('\n')}\n];\n`;
   caso('código que não cabe no contexto: a abertura avisa antes da leitura, com o tamanho', async (p) => {
-    const { out } = await p.sdd(['abrir', 'Tabela nova', '--porte', 'M', '--areas', 'tabela', '-'], 'a tabela ganha uma coluna');
-    has(out, /código citado acima: 1 arquivo, 900\d linhas, uns \d+ mil tokens\. Não cabe/, 'mapa <módulo> --ler <arquivos>', 'próximo: com o mapa na mão, escreva o contrato');
-    lacks((await p.sdd(['contexto', 'pedidos'])).out, 'Não cabe no seu contexto');
+    const { out } = await p.sdd(['open', 'Tabela nova', '--size', 'M', '--areas', 'tabela', '-'], 'a tabela ganha uma coluna');
+    has(out, /código citado acima: 1 arquivo, 900\d linhas, uns \d+ mil tokens\. Não cabe/, 'map <módulo> --read <arquivos>', 'próximo: com o mapa na mão, escreva o contrato');
+    lacks((await p.sdd(['context', 'pedidos'])).out, 'Não cabe no seu contexto');
   }, { files: { 'src/tabela.js': LONGO, 'docs/features/tabela.md': '# Feature: tabela\n\n**Keywords:** tabela\n**Arquivos principais:** src/tabela.js\n**Resumo:** A tabela.\n\n## Regras vigentes\n\n- **tem-linhas** — A tabela tem linhas.\n' } });
 });

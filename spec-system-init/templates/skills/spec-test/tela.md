@@ -12,7 +12,7 @@ Teste automático prova a regra; a tela também precisa ser vista. Use o navegad
 Achou defeito, corrija antes de registrar. Depois, uma linha por entrega manual do contrato, contando o que viu:
 
 ```
-node scripts/specctl.mjs provar <entrega> "375 e 1280 px: criei, editei e apaguei; vazio e erro 500 mostram mensagem; teclado ok"
+node scripts/specctl.mjs prove <entrega> "375 e 1280 px: criei, editei e apaguei; vazio e erro 500 mostram mensagem; teclado ok"
 ```
 
 Fluxo que não pode quebrar de novo merece um teste e2e, que roda só na suíte completa.

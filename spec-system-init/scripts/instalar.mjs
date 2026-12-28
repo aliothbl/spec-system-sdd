@@ -121,6 +121,16 @@ const addLines = (text, lines) => {
 /** No kit o modelo não se chama SKILL.md: o Codex procura esse nome em subpastas e listaria os modelos como skills de verdade. */
 const asSkill = (file) => file.replace(/MODELO\.md$/, 'SKILL.md');
 
+/** Os primeiros nomes da v5. Onde já estavam instalados viram atalho para o novo; projeto novo só recebe os novos. */
+const RENAMED = { 'spec-abrir': 'spec-open', 'spec-levantar': 'spec-plan', 'spec-desenvolver': 'spec-build', 'spec-testar': 'spec-test', 'spec-fechar': 'spec-close' };
+/** Arquivos de apoio que foram com a skill para a pasta nova. */
+const MOVED = ['spec-levantar/grande.md', 'spec-testar/tela.md'];
+/** O cabeçalho da skill nova (permissões, esforço), com o nome antigo e um corpo que manda ler a nova. */
+const shortcut = (text, old, name) => text
+  .replace(/^name: .+$/m, `name: ${old}`)
+  .replace(/^description: .+$/m, `description: Nome antigo de ${name}, que faz a mesma coisa.`)
+  .replace(/^(---\n[\s\S]*?\n---\n)[\s\S]*$/, (_, head) => `${head}\nEsta etapa agora se chama \`/${name}\`. Leia \`.claude/skills/${name}/SKILL.md\` e faça o que ela diz. Pedido do usuário: $ARGUMENTS\n`);
+
 // ───────────────────────────────────────────── Codex
 
 /** O mesmo texto, com os nomes que valem no Codex: lá a skill se chama com $, e as instruções moram no AGENTS.md. */
@@ -192,6 +202,15 @@ export function install(root, options = {}) {
       if (fs.statSync(path.join(TEMPLATES, dir, file)).isFile()) write(`.claude/${dir}/${asSkill(file)}`, template(`${dir}/${file}`));
     }
   }
+  for (const [old, name] of Object.entries(RENAMED)) {
+    const text = shortcut(template(`skills/${name}/MODELO.md`), old, name);
+    for (const [place, body] of [['.claude', text], ...(options.semCodex ? [] : [['.agents', codexSkill(text)]])]) if (current(`${place}/skills/${old}/SKILL.md`)) write(`${place}/skills/${old}/SKILL.md`, body);
+  }
+  for (const file of ['.claude', ...(options.semCodex ? [] : ['.agents'])].flatMap((place) => MOVED.map((name) => `${place}/skills/${name}`))) {
+    if (!fs.existsSync(at(file))) continue;
+    fs.rmSync(at(file));
+    written.push(`${file} (saiu: foi para a skill de nome novo)`);
+  }
   const settingsFile = '.claude/settings.json';
   const settings = current(settingsFile) ? readJson(at(settingsFile), null) : {};
   if (!settings) throw new Error(`${settingsFile} não é um JSON válido; corrija antes de instalar`);
@@ -230,7 +249,7 @@ export function install(root, options = {}) {
   if (wanted && !kept.length) write(gate, template('ci/docs-gate.yml'));
 
   fs.mkdirSync(at('docs/features'), { recursive: true });
-  const lint = spawnSync(process.execPath, [at('scripts/specctl.mjs'), 'lint', '--corrigir'], { cwd: root, encoding: 'utf8' });
+  const lint = spawnSync(process.execPath, [at('scripts/specctl.mjs'), 'lint', '--fix'], { cwd: root, encoding: 'utf8' });
   return { manifest, written, kept, allowed, missing: Object.entries(commands).filter(([, value]) => !value).map(([name]) => name), lint: `${lint.stdout}${lint.stderr}`.trim(), upgraded: Boolean(previous.schema) };
 }
 

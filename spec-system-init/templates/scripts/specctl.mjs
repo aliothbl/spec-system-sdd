@@ -3,7 +3,7 @@
  * specctl: a ferramenta do SDD v5. Node >= 18, sem dependências.
  *
  * Veio trabalhar no projeto? Não leia este arquivo: são dezenas de milhares de tokens que não ajudam
- * na sua tarefa. Cada saída diz o próximo passo, e "node scripts/specctl.mjs ajuda <comando>" traz o
+ * na sua tarefa. Cada saída diz o próximo passo, e "node scripts/specctl.mjs help <comando>" traz o
  * formato e tudo o que o comando confere.
  *
  * Os MDs de docs/ são a fonte da verdade do projeto. Esta ferramenta entrega a leitura certa em
@@ -309,7 +309,7 @@ function loadAreas() {
   walk('docs/features', '');
   return areas;
 }
-/** A ordem em que `loadAreas` percorre as pastas: sem ela, o índice que o fechar grava não é o que o lint espera. */
+/** A ordem em que `loadAreas` percorre as pastas: sem ela, o índice que o close grava não é o que o lint espera. */
 function inFolderOrder(areas) {
   const places = [...areas].map((entry) => ({ entry, parts: areaFile(entry[0]).split('/') }));
   places.sort((a, b) => {
@@ -422,7 +422,7 @@ function activeSpec(flags = {}) {
     const id = ids.find((candidate) => candidate.startsWith(flags.spec) || candidate.endsWith(flags.spec));
     return id ? loadSpec('active', id) : fail(`SPEC não encontrada em docs/active: ${flags.spec}`);
   }
-  if (ids.length === 0) fail(`nenhuma SPEC ativa nesta branch. Abra uma: ${TOOL} abrir "<título>" --porte P|M|G --areas a,b`);
+  if (ids.length === 0) fail(`nenhuma SPEC ativa nesta branch. Abra uma: ${TOOL} open "<título>" --size P|M|G --areas a,b`);
   if (ids.length > 1) fail(`há mais de uma SPEC ativa; escolha com --spec:\n${ids.map((id) => `  ${id}`).join('\n')}`);
   return loadSpec('active', ids[0]);
 }
@@ -553,14 +553,14 @@ function sealContract(spec, areas, { reason, approval } = {}) {
       'o contrato encolheu depois do lacre:',
       ...removed.map((line) => `  - ${line.text}`),
       'Só o usuário reduz o contrato. Devolva a linha, ou registre a decisão dele:',
-      `  ${TOOL} adiar <chave> --cita "<frase do usuário>"`,
+      `  ${TOOL} postpone <chave> --quote "<frase do usuário>"`,
     ].join('\n'));
   }
   if (changed.length && !reason) {
     fail([
       'o texto do contrato mudou depois do lacre:',
       ...changed.map((line) => `  antes:  ${line.before}\n  agora:  ${line.after}`),
-      `Se é correção, registre o motivo; ele aparece no fechamento: ${TOOL} contrato --motivo "<por quê>"`,
+      `Se é correção, registre o motivo; ele aparece no fechamento: ${TOOL} contract --reason "<por quê>"`,
     ].join('\n'));
   }
   if (!changed.length && !added.length && !approval && !reason) return 'igual';
@@ -717,7 +717,7 @@ function contractStatus(spec, areas, proofs) {
   const commands = spec.state('comandos', {});
   return spec.contract.map((item) => {
     if (item.action === 'entrega') {
-      if (item.check?.kind === 'manual') return { ...item, ok: Boolean(manual[item.key]), proof: manual[item.key]?.evidencia ?? null, missing: `confira e registre: ${TOOL} provar ${item.key} "<o que você viu>"` };
+      if (item.check?.kind === 'manual') return { ...item, ok: Boolean(manual[item.key]), proof: manual[item.key]?.evidencia ?? null, missing: `confira e registre: ${TOOL} prove ${item.key} "<o que você viu>"` };
       const run = commands[item.key];
       return { ...item, ok: Boolean(run?.ok) && run.comando === item.check?.how, proof: run?.ok ? `\`${run.comando}\`` : null, missing: 'o comando ainda não passou' };
     }
@@ -1045,7 +1045,7 @@ async function fullSuite({ force = false, spec = null, changed = [] } = {}) {
   if (outcome.ok && changedMeanwhile) return { ok: false, lines: [...outcome.lines, 'o código mudou enquanto a suíte rodava, então o resultado não vale. Se os próprios testes geram arquivos, ponha-os no .gitignore'] };
   if (outcome.unstable && spec && !changedMeanwhile) {
     spec.save('suite-instavel', { chave: suiteKey(tree), evidencia: { ...evidence, instaveis: outcome.unstable } });
-    outcome.lines.push(`Fora isso, a suíte passou. Se nada do que você mudou mexe no que esse teste usa (variável de ambiente, estado global, porta, arquivo em comum), feche com: ${TOOL} fechar --instavel "<por quê>". A suíte não roda de novo`);
+    outcome.lines.push(`Fora isso, a suíte passou. Se nada do que você mudou mexe no que esse teste usa (variável de ambiente, estado global, porta, arquivo em comum), feche com: ${TOOL} close --flaky "<por quê>". A suíte não roda de novo`);
   }
   return { ok: outcome.ok, unstable: outcome.unstable, evidence, lines: outcome.lines };
 }
@@ -1608,7 +1608,7 @@ function planMemory(spec, areas, changed) {
     const [area, slug] = splitKey(item.key);
     const current = findRule(areas, item.key)?.text ?? null;
     if (item.action !== 'nova' && seal.antes?.[item.key] && current !== seal.antes[item.key]) {
-      problems.push(`${item.key} mudou depois que você escreveu o contrato.\n    era:    ${seal.antes[item.key]}\n    agora:  ${current}\n    Ajuste o contrato ao texto de agora e confirme: ${TOOL} contrato --motivo "<por quê>"`);
+      problems.push(`${item.key} mudou depois que você escreveu o contrato.\n    era:    ${seal.antes[item.key]}\n    agora:  ${current}\n    Ajuste o contrato ao texto de agora e confirme: ${TOOL} contract --reason "<por quê>"`);
       continue;
     }
     if (item.action === 'remove') editor(area).drop('rules', slug);
@@ -1652,7 +1652,10 @@ function planMemory(spec, areas, changed) {
     editor(area).set('decisions', name, ruleLine(name, text, origin));
     count(area, `decisão ${name}`);
   }
-  for (const area of created) if (!summaries.has(area)) problems.push(`área nova "${area}": diga o que ela é, em ## Memória: - ${area} resumo: <uma frase>`);
+  for (const area of [...created].filter((name) => !summaries.has(name))) {
+    if (area === COMMON_AREA) editor(area).header(['Resumo'], 'Resumo', 'O que vale no projeto inteiro.');
+    else problems.push(`área nova "${area}": diga o que ela é, em ## Memória: - ${area} resumo: <uma frase>`);
+  }
 
   // O mapa arquivo → área se mantém sozinho: é ele que escolhe os testes afetados.
   const claimed = [...files.values()].flat();
@@ -1752,7 +1755,7 @@ const squash = (text) => plain(text).replace(/[^a-z0-9]+/g, ' ').trim();
 
 /** Uma citação do usuário só vale se ele a escreveu. Sem o hook ativo não dá para conferir, e isso fica registrado. */
 function checkQuote(quote) {
-  if (!quote || quote === true || squash(quote).length < 2) fail('falta a frase do usuário: --cita "<o que ele escreveu>"');
+  if (!quote || quote === true || squash(quote).length < 2) fail('falta a frase do usuário: --quote "<o que ele escreveu>"');
   const prompts = userPrompts();
   if (prompts.length === 0) return { citacao: quote, conferida: false };
   if (!prompts.some(({ texto }) => squash(texto).includes(squash(quote)))) fail(`não achei essa frase no que o usuário escreveu: "${quote}"\nPergunte a ele e use a resposta, palavra por palavra.`);
@@ -2213,7 +2216,7 @@ function reviewReason(spec, changed) {
   return lines > 400 ? `${lines} linhas de código mudaram` : null;
 }
 
-const reviewCall = () => `subagente spec-revisor (sem ele, um de uso geral): "Rode \`${TOOL} revisao\` em ${shown(root)} e faça o que ele diz."`;
+const reviewCall = () => `subagente spec-revisor (sem ele, um de uso geral): "Rode \`${TOOL} review\` em ${shown(root)} e faça o que ele diz."`;
 
 const taskDone = (task, status, changed) => {
   const mine = status.filter((item) => task.keys.includes(item.key));
@@ -2233,8 +2236,8 @@ function waveLines(spec, status, changed) {
     const open = waves[current].filter((task) => !taskDone(task, status, changed));
     lines.push(
       open.length > 1
-        ? `próximo: dispare ${open.length} subagentes na mesma mensagem, um por tarefa, cada um só com este pedido: "Rode \`${TOOL} tarefa <n>\` em ${shown(root)} e faça o que ele diz." (${open.map((task) => `T${task.number}`).join(', ')})`
-        : `próximo: faça a T${open[0].number} aqui mesmo (${TOOL} tarefa ${open[0].number} mostra o recorte dela)`,
+        ? `próximo: dispare ${open.length} subagentes na mesma mensagem, um por tarefa, cada um só com este pedido: "Rode \`${TOOL} task <n>\` em ${shown(root)} e faça o que ele diz." (${open.map((task) => `T${task.number}`).join(', ')})`
+        : `próximo: faça a T${open[0].number} aqui mesmo (${TOOL} task ${open[0].number} mostra o recorte dela)`,
     );
   }
   return { lines, open: current >= 0 };
@@ -2242,17 +2245,18 @@ function waveLines(spec, status, changed) {
 
 const closeHint = (spec, lead = 'próximo: feche', reviewed = false) => [
   `${lead}, contando o que a próxima pessoa não veria no código${spec.size === 'P' ? ' (se houver)' : ''}, uma frase por item:`,
-  `  ${TOOL} fechar --mensagem "<o commit, no estilo do projeto; rodapé de coautoria, se você usa, vai aqui>" - <<'FIM'`,
+  `  ${TOOL} close --message "<o commit, no estilo do projeto; rodapé de coautoria, se você usa, vai aqui>" - <<'FIM'`,
   ...(reviewed ? ['  achado 1: o que você corrigiu, ou por que não procede (uma linha por achado da revisão)'] : []),
   '  - area decisão nome-curto: o que foi escolhido e o que se perde com isso',
   '  - area armadilha nome-curto: o que engana quem mexe aqui',
   '  - area rejeitado nome-curto: caminho descartado e por quê',
+  '  - projeto decisão fluxo-nome: a → b → c, só se esta mudança criou, desviou ou cortou um caminho entre áreas',
   '  FIM',
-  `  Ele roda os testes, confere provas, diff e força dos testes, leva as regras do contrato para as áreas e commita código e docs juntos. Faltou algo, ele diz tudo de uma vez e não grava nada (${TOOL} ajuda fechar).`,
+  `  Ele roda os testes, confere provas, diff e força dos testes, leva as regras do contrato para as áreas e commita código e docs juntos. Faltou algo, ele diz tudo de uma vez e não grava nada (${TOOL} help close).`,
 ];
 
 function nextSteps(spec, status, changed) {
-  if (spec.contract.length === 0) return [`próximo: escreva o contrato (${TOOL} contrato - <<'FIM')`];
+  if (spec.contract.length === 0) return [`próximo: escreva o contrato (${TOOL} contract - <<'FIM')`];
   if (spec.tasks.length) {
     const { lines, open } = waveLines(spec, status, changed);
     if (open) return lines;
@@ -2260,18 +2264,18 @@ function nextSteps(spec, status, changed) {
   const missing = status.filter((item) => !item.ok);
   if (missing.length) {
     const screen = missing.some((item) => item.check?.kind === 'manual') && changed.some((file) => /\.(?:[jt]sx|vue|svelte|css|scss|html|dart)$/.test(file));
-    return [`falta ${plural(missing.length, 'prova', 'provas')}:`, ...missing.map((item) => `  ${item.key}: ${item.missing}`), ...(screen ? ['  o que olhar numa tela: .claude/skills/spec-testar/tela.md'] : [])];
+    return [`falta ${plural(missing.length, 'prova', 'provas')}:`, ...missing.map((item) => `  ${item.key}: ${item.missing}`), ...(screen ? ['  o que olhar numa tela: .claude/skills/spec-test/tela.md'] : [])];
   }
   const review = spec.state('revisao');
   const reason = review ? null : reviewReason(spec, changed);
   if (reason) {
     return [
       `próximo: revisão independente (${reason}), com um ${reviewCall()} Já está rodando? Só espere o relatório.`,
-      ...closeHint(spec, 'Com o relatório, vá direto ao fechar', true),
+      ...closeHint(spec, 'Com o relatório, vá direto ao close', true),
     ];
   }
   const unanswered = (review?.achados ?? []).filter((finding) => !finding.resposta && finding.nivel !== 'menor');
-  if (unanswered.length) return ['achados da revisão sem resposta:', ...unanswered.map((finding) => `  ${finding.n}. [${finding.nivel}] ${finding.texto}`), `próximo: corrija o que procede, sem medir de novo o que já veio medido, e responda cada um direto no fechar ("achado 1: corrigido em ...")`];
+  if (unanswered.length) return ['achados da revisão sem resposta:', ...unanswered.map((finding) => `  ${finding.n}. [${finding.nivel}] ${finding.texto}`), `próximo: corrija o que procede, sem medir de novo o que já veio medido, e responda cada um direto no close ("achado 1: corrigido em ...")`];
   return closeHint(spec);
 }
 
@@ -2325,7 +2329,7 @@ const CITED_PATH = /[\w.@-]+(?:\/[\w.@-]+)+/g;
 /** Uma linha que lembra do mapa: quem teve o contexto resumido volta por ela, e não relendo o código. */
 function mapLine(spec) {
   const names = mapNames(spec);
-  return names.length ? [`mapa do código: ${names.map((name) => `${name} (${plural(lineCount(mapFile(spec, name)), 'linha', 'linhas')})`).join(', ')}. ${TOOL} mapa mostra: leia-o em vez de reler os arquivos`] : [];
+  return names.length ? [`mapa do código: ${names.map((name) => `${name} (${plural(lineCount(mapFile(spec, name)), 'linha', 'linhas')})`).join(', ')}. ${TOOL} map mostra: leia-o em vez de reler os arquivos`] : [];
 }
 
 /** O que os mapas dizem sobre os arquivos de uma tarefa, até onde couber. */
@@ -2336,7 +2340,7 @@ function mapFor(spec, files, budget = 9_000) {
   let room = budget;
   const kept = new Set([...useful].sort((a, b) => b.hits - a.hits).filter(({ text }) => (text.length <= room ? ((room -= text.length), true) : false)));
   const more = unique(useful.filter((passage) => !kept.has(passage)).map(({ name }) => name));
-  return [...useful.filter((passage) => kept.has(passage)).map(({ text }) => text), ...(more.length ? [`(há mais sobre os seus arquivos: ${TOOL} mapa ${more.join(' ou mapa ')})`] : [])];
+  return [...useful.filter((passage) => kept.has(passage)).map(({ text }) => text), ...(more.length ? [`(há mais sobre os seus arquivos: ${TOOL} map ${more.join(' ou map ')})`] : [])];
 }
 
 /** Referências de um mapa que o código desmente: arquivo que não existe, ou linha depois do fim. */
@@ -2360,7 +2364,7 @@ function readingPlan({ files, lines, chars }) {
   return [
     `código citado acima: ${plural(files, 'arquivo', 'arquivos')}, ${lines} linhas, uns ${Math.round(chars / 3_500)} mil tokens. Não cabe no seu contexto junto com o trabalho: quando ele enche, vira resumo, e você relê tudo.`,
     'Não comece lendo. Mande subagentes mapearem em paralelo, um por módulo, com o pedido que este comando monta:',
-    `  ${TOOL} mapa <módulo> --ler <arquivos>`,
+    `  ${TOOL} map <módulo> --read <arquivos>`,
     '',
   ];
 }
@@ -2378,10 +2382,10 @@ function dirtyFiles() {
 }
 
 const contractHelp = (size, area, mapFirst = false) => [
-  ...(size === 'G' ? ['porte G: leia antes .claude/skills/spec-levantar/grande.md (como fatiar, mapear o código, desenhar e dividir em tarefas paralelas)'] : []),
+  ...(size === 'G' ? ['porte G: leia antes .claude/skills/spec-plan/grande.md (como fatiar, mapear o código, desenhar e dividir em tarefas paralelas)'] : []),
   `próximo: ${mapFirst ? 'com o mapa na mão,' : 'leia o código que importa e'} escreva o contrato, uma linha por regra que nasce, muda ou morre:`,
   '',
-  `${TOOL} contrato - <<'FIM'`,
+  `${TOOL} contract - <<'FIM'`,
   `nova ${area}/<regra>: comportamento novo, com os números e limites`,
   `muda ${area}/<regra existente>: texto novo da regra (o teste que a cita muda junto)`,
   `remove ${area}/<regra existente>: por que deixa de valer`,
@@ -2397,7 +2401,7 @@ const contractHelp = (size, area, mapFirst = false) => [
   'Regra antiga que só se aplica não ganha linha: cumpra, e cite a chave dela no teste que a exercita. O fechamento recolhe essas citações.',
   'Chaves curtas, em minúsculas com hífen. O texto de nova e muda vira a memória da área: escreva a regra como ela vai valer, sem "hoje", "agora" nem "passa a". "(suposto)" no fim da linha marca o que você decidiu sem o usuário; ele vê isso no fechamento.',
   'Cada linha precisa de um teste que cite a chave, no título ou num comentário.',
-  'Não precisa nascer completo: linha a mais entra a qualquer hora, linha mudada pede --motivo, linha a menos só com a palavra do usuário.',
+  'Não precisa nascer completo: linha a mais entra a qualquer hora, linha mudada pede --reason, linha a menos só com a palavra do usuário.',
 ];
 
 /** Na entrada da abertura, o pedido vem antes e o contrato depois. Linha de contrato torta fica no contrato, onde vira erro: no pedido ela sumiria calada. */
@@ -2414,21 +2418,21 @@ function splitOpening(input) {
 /** SPEC aberta na principal: alguém fez o merge antes de fechar, e ali ela trava toda demanda nova. */
 const strayOpen = (open) => open.map((id) => `${id} chegou à ${currentBranch()} sem ter sido fechada. Feche na branch dela e traga de novo: git switch ${loadSpec('active', id).branch} (com -c, se a branch não existe mais)`).join('\n');
 
-commands.abrir = async (rest, flags) => {
+commands.open = async (rest, flags) => {
   const areas = loadAreas();
   const open = specDirs('active');
   const words = rest.filter((word) => word !== '-');
-  if (open.length && flags['inclui-alteracoes'] && !words.length) {
+  if (open.length && flags['include-changes'] && !words.length) {
     const spec = activeSpec(flags);
     spec.save('abertura', { ...spec.state('abertura', {}), sujos: {} });
     return say(`${spec.id}: o que já estava alterado antes agora faz parte dela`);
   }
   if (open.length && onProtected()) fail(strayOpen(open));
-  if (open.length) fail(`já existe SPEC ativa nesta branch: ${open.join(', ')}\nContinue (${TOOL} status) e feche. Se a outra é mais urgente: ${TOOL} pausar "<onde parou>", git switch ${loadSpec('active', open[0]).base} e abra de lá.`);
-  if (!words.length) fail(`uso: ${TOOL} abrir "<título curto>" --porte P|M|G --areas a,b\n${Object.entries(SIZES).map(([size, text]) => `  ${size}: ${text}`).join('\n')}`);
+  if (open.length) fail(`já existe SPEC ativa nesta branch: ${open.join(', ')}\nContinue (${TOOL} status) e feche. Se a outra é mais urgente: ${TOOL} pause "<onde parou>", git switch ${loadSpec('active', open[0]).base} e abra de lá.`);
+  if (!words.length) fail(`uso: ${TOOL} open "<título curto>" --size P|M|G --areas a,b\n${Object.entries(SIZES).map(([size, text]) => `  ${size}: ${text}`).join('\n')}`);
   const slug = words.length === 1 && exists(`docs/future/${words[0]}.md`) ? words[0] : slugify(words.join(' '), 8);
-  const size = String(flags.porte ?? 'M').toUpperCase();
-  if (!SIZES[size]) fail(`porte inválido: ${flags.porte}. Use P, M ou G`);
+  const size = String(flags.size ?? 'M').toUpperCase();
+  if (!SIZES[size]) fail(`porte inválido: ${flags.size}. Use P, M ou G`);
 
   const stub = `docs/future/${slug}.md`;
   const stored = exists(stub) ? read(stub) : '';
@@ -2440,8 +2444,8 @@ commands.abrir = async (rest, flags) => {
   // Resposta a uma pergunta com opções não é pedido.
   const prompt = userPrompts().filter(({ pergunta }) => !pergunta).at(-1);
   const lastPrompt = prompt?.texto ?? '';
-  const file = typeof flags.pedido === 'string' ? path.resolve(flags.pedido) : null;
-  if (file && !fs.existsSync(file)) fail(`não achei o arquivo do pedido: ${flags.pedido}`);
+  const file = typeof flags.request === 'string' ? path.resolve(flags.request) : null;
+  if (file && !fs.existsSync(file)) fail(`não achei o arquivo do pedido: ${flags.request}`);
   const guessed = !file && !input.request && !fromFuture;
   const request = hideSecrets((file ? fs.readFileSync(file, 'utf8') : input.request || fromFuture || lastPrompt).replace(/\r\n/g, '\n').trim());
   const phrase = words.join(' ').trim();
@@ -2450,7 +2454,7 @@ commands.abrir = async (rest, flags) => {
   const chosen = flags.areas ? resolveAreas(splitList(flags.areas), areas) : suggestAreas(`${title} ${request}`, areas);
   if (!chosen.length) fail(`diga as áreas com --areas a,b (+nome cria uma nova).\nÁreas: ${[...areas.keys()].join(', ') || '(nenhuma ainda)'}`);
 
-  const before = flags['inclui-alteracoes'] ? {} : dirtyFiles();
+  const before = flags['include-changes'] ? {} : dirtyFiles();
   let branch = currentBranch();
   const created = !branch || onProtected();
   const base = created ? branch || headCommit() : manifest().ramos_protegidos.find((name) => git(['rev-parse', '--verify', '-q', name], { soft: true }).ok) ?? branch;
@@ -2491,9 +2495,9 @@ commands.abrir = async (rest, flags) => {
     `arquivo: ${dir}/main.md${request ? '' : ' (o pedido ficou em branco: preencha com as palavras do usuário)'}`,
     ...(guessed && request ? [`pedido, pela última mensagem do usuário: "${oneLine(request, 160)}". Se não é este, troque em ## Pedido`] : []),
     ...(flags.areas ? [] : [`áreas escolhidas pelas palavras do pedido: ${chosen.join(', ')}`]),
-    ...(dirty.length ? [`já estavam alterados e ficam fora desta SPEC: ${dirty.slice(0, 8).join(', ')}${dirty.length > 8 ? '…' : ''}`, `  se fazem parte dela: ${TOOL} abrir --inclui-alteracoes`] : []),
+    ...(dirty.length ? [`já estavam alterados e ficam fora desta SPEC: ${dirty.slice(0, 8).join(', ')}${dirty.length > 8 ? '…' : ''}`, `  se fazem parte dela: ${TOOL} open --include-changes`] : []),
     ...others.map((spec) => `em voo na branch ${spec.branch}: ${spec.title} (${spec.keys.map(({ action, key }) => `${action} ${key}`).join(', ') || spec.areas.join(', ')})`),
-    ...(git(['remote'], { soft: true }).out.trim() ? [`outro clone só fica sabendo desta SPEC com ${TOOL} avisar`] : []),
+    ...(git(['remote'], { soft: true }).out.trim() ? [`outro clone só fica sabendo desta SPEC com ${TOOL} announce`] : []),
   );
   if (input.contract) say(acceptContract(mergeText(loadSpec('active', id), input.contract), areas));
   else {
@@ -2506,7 +2510,7 @@ commands.abrir = async (rest, flags) => {
   return 0;
 };
 
-commands.contexto = async (rest) => {
+commands.context = async (rest) => {
   const areas = loadAreas();
   const named = rest.flatMap((word) => word.split(',')).filter(Boolean);
   const byName = named.length && named.every((name) => areas.has(name));
@@ -2534,15 +2538,15 @@ function acceptContract(spec, areas, flags = {}) {
   const keys = new Set(spec.contract.map((item) => item.key));
   problems.push(...plan.problems, ...spec.tasks.flatMap((task) => task.keys.filter((key) => !keys.has(key)).map((key) => `T${task.number} cita ${key}, que não está no contrato`)));
   if (spec.size === 'G' && !spec.text('Desenho')) problems.push('porte G precisa de ## Desenho: módulos, interfaces com assinatura, dados e riscos');
-  if (problems.length) fail(`o contrato ainda não fecha:\n${problems.map((problem) => `  - ${problem}`).join('\n')}\nMande só as linhas corrigidas, com ${TOOL} contrato - <<'FIM'; as outras já estão em ${spec.dir}/main.md`);
+  if (problems.length) fail(`o contrato ainda não fecha:\n${problems.map((problem) => `  - ${problem}`).join('\n')}\nMande só as linhas corrigidas, com ${TOOL} contract - <<'FIM'; as outras já estão em ${spec.dir}/main.md`);
 
   const needsUser = manifest().aprovacao === 'usuario' && !isSmall(spec) && !spec.state('lacre')?.aprovado;
-  const approval = flags.aprovado ? { em: now(), ...checkQuote(flags.aprovado) } : undefined;
+  const approval = flags.approved ? { em: now(), ...checkQuote(flags.approved) } : undefined;
   const change = sealChanges(spec);
-  const result = sealContract(spec, areas, { reason: typeof flags.motivo === 'string' ? flags.motivo : undefined, approval });
+  const result = sealContract(spec, areas, { reason: typeof flags.reason === 'string' ? flags.reason : undefined, approval });
   writeJournal(spec, [
-    ...(change?.changed ?? []).map(({ before, after }) => ({ kind: 'contrato', text: `mudou "${oneLine(before, 300)}" para "${oneLine(after, 300)}". Motivo: ${flags.motivo}` })),
-    ...(change?.added ?? []).map((item) => ({ kind: 'contrato', text: `entrou "${oneLine(contractText(item), 300)}"${typeof flags.motivo === 'string' ? `. Motivo: ${flags.motivo}` : ''}` })),
+    ...(change?.changed ?? []).map(({ before, after }) => ({ kind: 'contrato', text: `mudou "${oneLine(before, 300)}" para "${oneLine(after, 300)}". Motivo: ${flags.reason}` })),
+    ...(change?.added ?? []).map((item) => ({ kind: 'contrato', text: `entrou "${oneLine(contractText(item), 300)}"${typeof flags.reason === 'string' ? `. Motivo: ${flags.reason}` : ''}` })),
     ...(approval ? [{ kind: 'contrato', text: `aprovado pelo usuário: "${approval.citacao}"${approval.conferida ? '' : ' (citação não conferida)'}` }] : []),
   ]);
   const by = (action) => spec.contract.filter((item) => item.action === action).length;
@@ -2557,7 +2561,7 @@ function acceptContract(spec, areas, flags = {}) {
     ...(forgotten.length ? [`o pedido também numera ${forgotten.join(', ')}, e nenhuma linha os cita: cubra, ou diga em ## Fora por que não entram`] : []),
     ...(['novo', 'ampliado'].includes(result) ? uncited(spec, areas) : []),
   ];
-  if (needsUser && !approval) return [...lines, `próximo: mostre o contrato ao usuário e espere. Com o ok dele: ${TOOL} contrato --aprovado "<o que ele respondeu>"`];
+  if (needsUser && !approval) return [...lines, `próximo: mostre o contrato ao usuário e espere. Com o ok dele: ${TOOL} contract --approved "<o que ele respondeu>"`];
   if (spec.tasks.length) return [...lines, ...waveLines(spec, contractStatus(spec, areas, findProofs(areaNamesOf(areas, spec))), changedFiles(spec)).lines];
   const cite = `Cada teste cita a chave da regra que prova, no título ou num comentário. ${WEAK_SPOTS}`;
   const reviewed = spec.state('revisao');
@@ -2568,16 +2572,16 @@ function acceptContract(spec, areas, flags = {}) {
       `próximo: escreva o código do contrato inteiro. Com ele de pé, dispare a revisão independente (${review}) em segundo plano e escreva os testes enquanto ela lê:`,
       `  ${reviewCall()}`,
       `${cite} Quem relê o código inteiro é o revisor, não você.`,
-      ...closeHint(spec, 'Com testes e relatório prontos, vá direto ao fechar', true),
+      ...closeHint(spec, 'Com testes e relatório prontos, vá direto ao close', true),
     ];
   }
-  return [...lines, `próximo: escreva os testes e o código do contrato inteiro. ${cite}`, ...closeHint(spec, 'Depois, vá direto ao fechar', Boolean(reviewed?.achados.length))];
+  return [...lines, `próximo: escreva os testes e o código do contrato inteiro. ${cite}`, ...closeHint(spec, 'Depois, vá direto ao close', Boolean(reviewed?.achados.length))];
 }
 
 /** Quem volta a trabalhar já leu a nota da pausa. */
 const resume = (spec) => spec?.state('pausa') && spec.save('pausa', null);
 
-commands.contrato = async (rest, flags) => {
+commands.contract = async (rest, flags) => {
   const areas = loadAreas();
   const input = hideSecrets(await readInput(rest.includes('-')));
   let spec = activeSpec(flags);
@@ -2587,7 +2591,7 @@ commands.contrato = async (rest, flags) => {
   return 0;
 };
 
-commands.tarefa = async (rest, flags) => {
+commands.task = async (rest, flags) => {
   const spec = activeSpec(flags);
   const areas = loadAreas();
   const number = Number(String(rest[0] ?? '').replace(/^t/i, ''));
@@ -2614,7 +2618,7 @@ commands.tarefa = async (rest, flags) => {
     '- Leia só o código de que precisa, siga o estilo dele e escreva o teste junto. Cada regra acima aparece pela chave no título de um teste ou num comentário dele.',
     `- ${CODE_SHAPE}`,
     `- ${WEAK_SPOTS}`,
-    `- Rode seus testes quando tudo estiver escrito: ${TOOL} testar ${tests.join(' ') || '<seus testes>'}`,
+    `- Rode seus testes quando tudo estiver escrito: ${TOOL} test ${tests.join(' ') || '<seus testes>'}`,
     '- Falhou por causa de um arquivo que não é seu? Outro agente está no meio dele: espere um minuto e repita, sem mexer nele.',
     '- Não rode a suíte completa, não edite docs/ e não use git add, commit, stash, switch nem restore: quem coordena faz isso.',
     '- Precisa de algo fora dos seus arquivos? Não mexa: diga na resposta.',
@@ -2624,28 +2628,28 @@ commands.tarefa = async (rest, flags) => {
   return 0;
 };
 
-commands.mapa = async (rest, flags) => {
+commands.map = async (rest, flags) => {
   const spec = activeSpec(flags);
   const names = mapNames(spec);
   const [name] = rest.filter((word) => word !== '-').map((word) => slugify(word, 6));
   if (!name) {
-    say(names.length ? names.map((item) => `# ${item} (${mapFile(spec, item)})\n\n${read(mapFile(spec, item)).trim()}\n`) : `nenhum mapa ainda. Para encomendar um a um subagente: ${TOOL} mapa <módulo> --ler <arquivos>`);
+    say(names.length ? names.map((item) => `# ${item} (${mapFile(spec, item)})\n\n${read(mapFile(spec, item)).trim()}\n`) : `nenhum mapa ainda. Para encomendar um a um subagente: ${TOOL} map <módulo> --read <arquivos>`);
     return 0;
   }
   if (rest.includes('-')) {
     const text = await readInput(true);
-    if (!text) fail(`uso: ${TOOL} mapa ${name} - <<'FIM' ... FIM`);
+    if (!text) fail(`uso: ${TOOL} map ${name} - <<'FIM' ... FIM`);
     write(mapFile(spec, name), `${text.trim()}\n`);
     const wrong = wrongReferences(text);
     say(`mapa guardado: ${mapFile(spec, name)} (${plural(text.trim().split('\n').length, 'linha', 'linhas')})`, ...(wrong.length ? [`não existe no código, confira e grave de novo: ${wrong.slice(0, 12).join(', ')}`] : []));
     return 0;
   }
-  if (!flags.ler) {
-    if (!names.includes(name)) fail(`não há mapa "${name}"${names.length ? `; existem: ${names.join(', ')}` : ''}. Para encomendar a um subagente: ${TOOL} mapa ${name} --ler <arquivos>`);
+  if (!flags.read) {
+    if (!names.includes(name)) fail(`não há mapa "${name}"${names.length ? `; existem: ${names.join(', ')}` : ''}. Para encomendar a um subagente: ${TOOL} map ${name} --read <arquivos>`);
     say(read(mapFile(spec, name)).trim());
     return 0;
   }
-  const files = splitList(flags.ler).map((file) => file.replace(/\\/g, '/'));
+  const files = splitList(flags.read).map((file) => file.replace(/\\/g, '/'));
   const missing = files.filter((file) => !exists(file));
   if (missing.length) fail(`não existe: ${missing.join(', ')}`);
   const written = precedents(`${spec.title} ${files.map((file) => path.posix.basename(file).replace(/\.\w+$/, '')).join(' ')}`, 3);
@@ -2670,7 +2674,7 @@ commands.mapa = async (rest, flags) => {
     'Trecho de código, só quando o texto exato importa. O que procurou e não achou, diga.',
     '',
     'Grave com o comando abaixo. Ele confere as referências sozinho; não as confira uma a uma:',
-    `${TOOL} mapa ${name} - <<'FIM'`,
+    `${TOOL} map ${name} - <<'FIM'`,
     '...',
     'FIM',
     'Depois responda em até 5 linhas: onde a mudança entra e o que surpreendeu. O mapa não precisa vir na resposta.',
@@ -2678,7 +2682,7 @@ commands.mapa = async (rest, flags) => {
   return 0;
 };
 
-commands.testar = async (rest, flags) => {
+commands.test = async (rest, flags) => {
   const given = rest.filter((word) => word !== '-');
   const config = manifest().comandos;
   const areas = loadAreas();
@@ -2704,8 +2708,8 @@ commands.testar = async (rest, flags) => {
   const changed = spec ? changedFiles(spec) : Object.keys(dirtyFiles());
   let outcome;
   let files = [];
-  if (flags.tudo) {
-    const [suite, deliveries] = await Promise.all([fullSuite({ force: Boolean(flags['de-novo']), spec, changed }), spec ? runDeliveries(spec) : { ok: true, lines: [] }]);
+  if (flags.all) {
+    const [suite, deliveries] = await Promise.all([fullSuite({ force: Boolean(flags.again), spec, changed }), spec ? runDeliveries(spec) : { ok: true, lines: [] }]);
     outcome = { ok: suite.ok && deliveries.ok, unstable: deliveries.ok && suite.unstable, lines: [...suite.lines, ...deliveries.lines] };
   } else {
     files = affectedTests({ spec, areas, proofs, changed });
@@ -2721,18 +2725,18 @@ commands.testar = async (rest, flags) => {
     if (!outcome.unstable) say('próximo: corrija a causa e rode de novo só depois de mudar algo.');
     return 1;
   }
-  if (!flags.tudo && status.length && almostProven(status)) say(challengeLines(await challenge(spec, changed, files)));
+  if (!flags.all && status.length && almostProven(status)) say(challengeLines(await challenge(spec, changed, files)));
   say(nextSteps(spec, status, changed));
   return 0;
 };
 
-commands.provar = async (rest, flags) => {
+commands.prove = async (rest, flags) => {
   const spec = activeSpec(flags);
   const [key, ...words] = rest;
   const item = spec.contract.find((entry) => entry.key === key) ?? fail(`não está no contrato: ${key ?? ''}`);
   if (item.check?.kind !== 'manual') fail(`${key} não é conferência manual: ${item.action === 'entrega' ? 'o comando dela prova' : 'a prova é um teste que cite a chave'}`);
   const evidence = words.join(' ').trim();
-  if (evidence.length < 10) fail(`diga o que você viu: ${TOOL} provar ${key} "<passos e resultado>"`);
+  if (evidence.length < 10) fail(`diga o que você viu: ${TOOL} prove ${key} "<passos e resultado>"`);
   spec.save('manuais', { ...spec.state('manuais', {}), [key]: { em: now(), evidencia: evidence } });
   say(`${key}: conferência registrada`);
   return 0;
@@ -2740,7 +2744,7 @@ commands.provar = async (rest, flags) => {
 
 const FINDING = /^(?:[-*]|\d+[.)])?\s*\[(bloqueia|importa|menor)\]\s*(.+)$/i;
 
-commands.revisao = async (rest, flags) => {
+commands.review = async (rest, flags) => {
   const spec = activeSpec(flags);
   const areas = loadAreas();
   const input = await readInput(rest.includes('-'));
@@ -2782,7 +2786,7 @@ commands.revisao = async (rest, flags) => {
     ...(contractStatus(spec, areas, findProofs(areaNamesOf(areas, spec))).every((item) => item.ok) ? [] : ['Os testes estão sendo escritos enquanto você lê: teste que falta não é achado.']),
     '',
     'Registre com:',
-    `${TOOL} revisao - <<'FIM'`,
+    `${TOOL} review - <<'FIM'`,
     '[bloqueia] src/a.js:10: com X, acontece Y; o contrato pede Z',
     '[importa] ...',
     '[menor] ...',
@@ -2959,7 +2963,7 @@ function canWrite(file) {
 }
 /** Documentos com mudança que o usuário ainda não commitou: um commit da SPEC não pode levá-los junto. */
 const draftDocs = (own = []) => new Set([...gitList(['diff', '--name-only', '--no-renames', '--relative', headCommit() || EMPTY_TREE]), ...untracked()].filter((file) => file.endsWith('.md') && !own.includes(file)));
-const leftLinks = (files) => (files.length ? [`link para a SPEC que mudou de pasta ficou como estava, porque o arquivo tem mudança sua ou está protegido: ${files.join(', ')}. Depois: ${TOOL} lint --corrigir`] : []);
+const leftLinks = (files) => (files.length ? [`link para a SPEC que mudou de pasta ficou como estava, porque o arquivo tem mudança sua ou está protegido: ${files.join(', ')}. Depois: ${TOOL} lint --fix`] : []);
 
 function transaction(writes, removals, action) {
   const backup = new Map();
@@ -3051,18 +3055,18 @@ function closingSection(spec, { status, evidence, explain, reason, plan, assumed
   return lines.join('\n');
 }
 
-commands.fechar = async (rest, flags) => {
+commands.close = async (rest, flags) => {
   const input = hideSecrets(await readInput(rest.includes('-')));
   let spec = activeSpec(flags);
   if (input) spec = mergeClosing(spec, input);
-  if (typeof flags.mensagem === 'string') spec.save('mensagem', hideSecrets(flags.mensagem));
+  if (typeof flags.message === 'string') spec.save('mensagem', hideSecrets(flags.message));
   const areas = loadAreas();
   const changed = changedFiles(spec);
-  const reason = typeof flags.motivo === 'string' ? flags.motivo : null;
+  const reason = typeof flags.reason === 'string' ? flags.reason : null;
 
   // A última suíte só falhou em teste instável de antes, e quem fecha responde por isso: vale como passada, neste mesmo código.
   const shaky = spec.state('suite-instavel');
-  if (typeof flags.instavel === 'string' && shaky?.chave === suiteKey(codeTree())) rememberSuite(shaky.chave, { ...shaky.evidencia, motivo: flags.instavel });
+  if (typeof flags.flaky === 'string' && shaky?.chave === suiteKey(codeTree())) rememberSuite(shaky.chave, { ...shaky.evidencia, motivo: flags.flaky });
 
   // Primeiro o que é barato conferir; nada é gravado enquanto houver pendência.
   const code = [];
@@ -3079,7 +3083,7 @@ commands.fechar = async (rest, flags) => {
   const { blocking, explain } = inspectDiff(spec, changed);
   code.push(...blocking);
   if (!contract.length) explain.push(...staleRules(spec, status, proofs));
-  if (explain.length && !reason) code.push(...explain.map((text) => `${text}. Acerte, ou feche com --motivo "<por que é correto>"`));
+  if (explain.length && !reason) code.push(...explain.map((text) => `${text}. Acerte, ou feche com --reason "<por que é correto>"`));
   const review = spec.state('revisao');
   const why = review ? null : reviewReason(spec, changed);
   if (why) code.push(`falta a revisão independente (${why}): ${reviewCall()}`);
@@ -3089,7 +3093,7 @@ commands.fechar = async (rest, flags) => {
   const plan = contract.length ? { problems: [], notes: [], texts: new Map(), counts: new Map() } : planMemory(spec, areas, changed);
   docs.push(...plan.problems, ...forgottenRequirements(spec).map((id) => `${id} está no pedido, e nenhuma linha o cita: cubra, ou diga em ## Fora por que não entra`));
   docs.push(...secretsInDocs([[`${spec.dir}/main.md`, read(`${spec.dir}/main.md`)], ...attachments(spec, spec.dir), ...[...plan.texts].map(([name, text]) => [areaFile(name), text])]));
-  if (!isSmall(spec) && !spec.memory.length && !flags['sem-memoria']) docs.push('nada foi registrado para a próxima pessoa. Conte decisões, armadilhas e caminhos rejeitados (- area decisão: ...), ou confirme que não há com --sem-memoria');
+  if (!isSmall(spec) && !spec.memory.length && !flags['no-memory']) docs.push('nada foi registrado para a próxima pessoa. Conte decisões, armadilhas e caminhos rejeitados (- area decisão: ...), ou confirme que não há com --no-memory');
 
   // Uma tentativa conta tudo o que falta: primeiro os testes do que mudou, depois as quebras, e a suíte inteira só com o resto em ordem.
   const files = affectedTests({ spec, areas, proofs, changed });
@@ -3107,8 +3111,8 @@ commands.fechar = async (rest, flags) => {
       ...suite.lines,
       ...(misses ? challengeLines(challenged) : []),
       ...(pending.length ? ['não dá para fechar ainda:', ...pending] : []),
-      `nada foi gravado na memória das áreas. ${misses && !pending.length && suite.ok ? 'Escreva os testes que faltam, ou repita o fechar se nenhuma dessas quebras importa.' : suite.unstable && !pending.length ? '' : 'Resolva tudo e chame de novo.'}`.trim(),
-      ...(input || typeof flags.mensagem === 'string' ? [`A mensagem e as linhas de memória já estão guardadas na SPEC: da próxima vez, basta ${TOOL} fechar`] : []),
+      `nada foi gravado na memória das áreas. ${misses && !pending.length && suite.ok ? 'Escreva os testes que faltam, ou repita o close se nenhuma dessas quebras importa.' : suite.unstable && !pending.length ? '' : 'Resolva tudo e chame de novo.'}`.trim(),
+      ...(input || typeof flags.message === 'string' ? [`A mensagem e as linhas de memória já estão guardadas na SPEC: da próxima vez, basta ${TOOL} close`] : []),
     );
     return 1;
   }
@@ -3127,7 +3131,7 @@ commands.fechar = async (rest, flags) => {
   for (const [file, text] of links.changed) writes.set(file, text);
 
   const config = manifest();
-  const automatic = config.commit === 'automatico' && !flags['sem-commit'];
+  const automatic = config.commit === 'automatico' && !flags['no-commit'];
   const message = commitMessage(spec.state('mensagem') ?? spec.title, spec.id);
   const claim = claimFile(spec.id);
   const commit = transaction(writes, [spec.dir, claim], () => (automatic ? commitPaths([...changed, ...writes.keys(), ...spec.areas.map(areaFile), spec.dir, 'docs/future', claim], message) : null));
@@ -3153,20 +3157,20 @@ commands.fechar = async (rest, flags) => {
   return 0;
 };
 
-commands.adiar = async (rest, flags) => {
+commands.postpone = async (rest, flags) => {
   const spec = activeSpec(flags);
   const item = spec.contract.find((entry) => entry.key === rest[0]) ?? fail(`não está no contrato: ${rest[0] ?? ''}`);
   if (spec.contract.length === 1) fail('é a única linha do contrato: para desistir de tudo, use descartar');
-  const quote = checkQuote(flags.cita);
+  const quote = checkQuote(flags.quote);
   const areas = loadAreas();
   if (!spec.state('lacre')) sealContract(spec, areas);
   const seal = spec.state('lacre');
   const section = spec.sections.find(({ title }) => title && plain(title) === 'contrato');
   const kept = section.lines.filter((line) => /^\s/.test(line) || parseContractLine(line)?.key !== item.key);
   saveSections(spec, { Contrato: kept.join('\n') });
-  spec.save('lacre', { ...seal, linhas: seal.linhas.filter((line) => line.key !== item.key), reducoes: [...seal.reducoes, { em: now(), chave: item.key, texto: contractText(item), ...quote, ...(flags['de-vez'] ? { desistiu: true } : {}) }] });
-  writeJournal(spec, [{ kind: 'contrato', text: `${flags['de-vez'] ? 'saiu de vez' : 'ficou para depois'} "${oneLine(contractText(item), 300)}". Usuário: "${quote.citacao}"` }]);
-  if (flags['de-vez']) return say(`saiu do contrato: ${item.key}. Nada foi guardado para depois`);
+  spec.save('lacre', { ...seal, linhas: seal.linhas.filter((line) => line.key !== item.key), reducoes: [...seal.reducoes, { em: now(), chave: item.key, texto: contractText(item), ...quote, ...(flags.drop ? { desistiu: true } : {}) }] });
+  writeJournal(spec, [{ kind: 'contrato', text: `${flags.drop ? 'saiu de vez' : 'ficou para depois'} "${oneLine(contractText(item), 300)}". Usuário: "${quote.citacao}"` }]);
+  if (flags.drop) return say(`saiu do contrato: ${item.key}. Nada foi guardado para depois`);
   const slug = slugify(item.key.replace(/\//g, ' '), 8);
   const file = `docs/future/${slug}.md`;
   write(file, keepFormer(`${contractText(item)}\n\nAdiado na ${spec.id}, em ${now()}. Usuário: "${quote.citacao}"\n`, read(file)));
@@ -3192,17 +3196,17 @@ export function bornFrom(id, slug) {
   return own === slug || [5, 6, 7, 8].some((words) => slugify(own, words) === slug);
 }
 
-commands.guardar = async (rest, flags) => {
+commands.save = async (rest, flags) => {
   const slug = slugify(rest.filter((word) => word !== '-').join(' '), 8);
   const input = hideSecrets(await readInput(rest.includes('-')));
-  if (!rest.length || !input) fail(`uso: ${TOOL} guardar <slug> [--depende outro-slug] [--ordem 1] - <<'FIM' ... FIM`);
-  const depends = splitList(flags.depende);
-  const fields = [...(flags.ordem ? [`**Ordem:** ${flags.ordem}`] : []), ...(depends.length ? [`**Depende de:** ${depends.join(', ')}`] : [])];
+  if (!rest.length || !input) fail(`uso: ${TOOL} save <slug> [--depends outro-slug] [--order 1] - <<'FIM' ... FIM`);
+  const depends = splitList(flags.depends);
+  const fields = [...(flags.order ? [`**Ordem:** ${flags.order}`] : []), ...(depends.length ? [`**Depende de:** ${depends.join(', ')}`] : [])];
   const file = `docs/future/${slug}.md`;
   const open = specDirs('active').filter((id) => bornFrom(id, slug)).map((id) => loadSpec('active', id));
   const former = open.map((spec) => (spec.state('abertura')?.id_antigo ? `Id na versão antiga: ${spec.id}` : read(`${spec.dir}/main.md`)));
   write(file, keepFormer(`${fields.length ? `${fields.join('\n')}\n\n` : ''}${input}\n`, read(file), ...former));
-  say(`guardado: docs/future/${slug}.md. Para começar: ${TOOL} abrir ${slug}`);
+  say(`guardado: docs/future/${slug}.md. Para começar: ${TOOL} open ${slug}`);
   return 0;
 };
 
@@ -3249,9 +3253,9 @@ function lostDependencies() {
   });
 }
 
-commands.descartar = async (rest, flags) => {
+commands.discard = async (rest, flags) => {
   const spec = activeSpec(flags);
-  if (typeof flags.motivo !== 'string') fail(`diga por quê: ${TOOL} descartar --motivo "<razão>". O código fica como está; só a SPEC sai de active.`);
+  if (typeof flags.reason !== 'string') fail(`diga por quê: ${TOOL} discard --reason "<razão>". O código fica como está; só a SPEC sai de active.`);
   const areas = loadAreas();
   const lessons = spec.memory.map(parseMemoryLine).filter((memory) => memory && MEMORY_SECTION[memory.kind] && areas.has(ownerOf(memory.area, areas)));
   const editors = new Map();
@@ -3260,7 +3264,7 @@ commands.descartar = async (rest, flags) => {
     if (!editors.has(area)) editors.set(area, editArea(read(areaFile(area))));
     editors.get(area).set(MEMORY_SECTION[kind], slug ?? slugify(text), ruleLine(slug ?? slugify(text), text, shortId(spec.id)));
   }
-  const sections = [...spec.sections.filter(({ title, lines }) => title === null || lines.join('').trim()), { title: 'Descarte', lines: [`${now()}: ${flags.motivo}`] }];
+  const sections = [...spec.sections.filter(({ title, lines }) => title === null || lines.join('').trim()), { title: 'Descarte', lines: [`${now()}: ${flags.reason}`] }];
   const discard = `docs/discard/${spec.id}`;
   const writes = new Map([[`${discard}/main.md`, joinSections(sections)], ...attachments(spec, discard), ...[...editors].map(([area, editor]) => [areaFile(area), editor.text()])]);
   const links = movedLinks({ move: { from: spec.dir, to: discard }, writes, busy: draftDocs() });
@@ -3271,7 +3275,7 @@ commands.descartar = async (rest, flags) => {
 };
 
 /** O aviso vai direto para a principal, num commit à parte: a pasta de trabalho e a branch da SPEC não mudam. */
-commands.avisar = async (rest, flags) => {
+commands.announce = async (rest, flags) => {
   const spec = activeSpec(flags);
   const file = claimFile(spec.id);
   const remote = git(['remote'], { soft: true }).out.split('\n')[0].trim();
@@ -3321,22 +3325,22 @@ commands.status = async (rest, flags) => {
   return 0;
 };
 
-commands.pausar = async (rest, flags) => {
+commands.pause = async (rest, flags) => {
   const spec = activeSpec(flags);
   const note = hideSecrets(rest.join(' ').trim());
-  if (note.length < 10) fail(`conte onde parou e o que vem depois: ${TOOL} pausar "<nota>"`);
+  if (note.length < 10) fail(`conte onde parou e o que vem depois: ${TOOL} pause "<nota>"`);
   if (onProtected()) fail(`você está em ${currentBranch()}; pause na branch da SPEC (${spec.branch})`);
   spec.save('pausa', { em: now(), nota: note });
   writeJournal(spec, [{ kind: 'pausa', text: note }]);
-  const commit = manifest().commit === 'automatico' && !flags['sem-commit'] ? commitPaths([...changedFiles(spec), spec.dir, 'docs/future'], commitMessage(`wip: ${spec.title}\n\n${note}`, spec.id)) : null;
+  const commit = manifest().commit === 'automatico' && !flags['no-commit'] ? commitPaths([...changedFiles(spec), spec.dir, 'docs/future'], commitMessage(`wip: ${spec.title}\n\n${note}`, spec.id)) : null;
   say(`pausada${commit ? `, com o trabalho salvo no commit ${commit}` : ''}. Para voltar: git switch ${spec.branch} e ${TOOL} status`);
   return 0;
 };
 
-commands.anotar = async (rest, flags) => {
+commands.note = async (rest, flags) => {
   const input = await readInput(rest.includes('-'));
   const text = [rest.filter((word) => word !== '-').join(' '), input].filter(Boolean).join('\n');
-  if (text.trim().length < 10) fail(`uso: ${TOOL} anotar "decisão: <o que foi escolhido, e por quê>"\nTipos: ${NOTE_KINDS.join(', ')}`);
+  if (text.trim().length < 10) fail(`uso: ${TOOL} note "decisão: <o que foi escolhido, e por quê>"\nTipos: ${NOTE_KINDS.join(', ')}`);
   const spec = activeSpec(flags);
   const entries = text.split('\n').filter((line) => line.trim()).map((line) => {
     const [, given, body] = /^\s*(?:-\s*)?([\p{L}]+):\s+(.+)$/u.exec(line) ?? [];
@@ -3348,9 +3352,9 @@ commands.anotar = async (rest, flags) => {
 };
 
 /** De onde veio uma regra: as SPECs que a criaram ou mudaram, e o que cada uma registrou sobre ela. */
-commands.porque = async (rest) => {
+commands.why = async (rest) => {
   const areas = loadAreas();
-  const key = rest[0] ?? fail(`uso: ${TOOL} porque <area/regra>`);
+  const key = rest[0] ?? fail(`uso: ${TOOL} why <area/regra>`);
   const rule = key.includes('/') ? findRule(areas, key) : null;
   const words = `${key.replace(/[/-]/g, ' ')} ${rule?.text ?? ''}`;
   const cites = new RegExp(`(?<![\\w/-])${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w/-])`);
@@ -3360,7 +3364,7 @@ commands.porque = async (rest) => {
     .filter(({ id, main }) => born?.test(id) || cites.test(main)).sort((a, b) => a.id.localeCompare(b.id));
   if (!rule && !specs.length) {
     const near = closest(key, allKeys(areas));
-    fail(`nada registrado sobre ${key}.${near.length ? ` Parecidas: ${near.join(', ')}.` : ''} Por assunto: ${TOOL} buscar <termos>`);
+    fail(`nada registrado sobre ${key}.${near.length ? ` Parecidas: ${near.join(', ')}.` : ''} Por assunto: ${TOOL} search <termos>`);
   }
   say(`${key}: ${rule?.text ?? '(não vale mais)'}${rule?.spec ? ` (${rule.spec})` : ''}`);
   const area = areas.get(splitKey(key)[0]);
@@ -3391,10 +3395,10 @@ function glimpse(text, wanted) {
   return parts.map((part) => [hits(part), part]).sort((a, b) => b[0] - a[0])[0]?.[1] ?? '';
 }
 
-commands.buscar = async (rest) => {
+commands.search = async (rest) => {
   const about = rest.join(' ');
   const wanted = new Set(searchWords(about));
-  if (!wanted.size) fail(`uso: ${TOOL} buscar <termos>`);
+  if (!wanted.size) fail(`uso: ${TOOL} search <termos>`);
   const LABEL = { regras: 'regra', decisões: 'decisão em', armadilhas: 'armadilha em', 'já rejeitado': 'rejeitado em' };
   const own = [...loadAreas().values()].flatMap(areaItems).map(({ name, kind, slug, line, passage }) =>
     passage ? { ...passage, file: areaFile(name), owner: name } : { owner: `${name}/${slug}`, title: '', text: line, place: `${LABEL[kind]} ${kind === 'regras' ? `${name}/${slug}` : name}` });
@@ -3444,7 +3448,7 @@ commands.lint = async (rest, flags) => {
   if (!readJson(MANIFEST, null)) problems.push(`${MANIFEST} não é um JSON válido`);
   let areas = loadAreas();
   let prosaic = 0;
-  if (flags.corrigir && [...areas.values()].filter(joinRepeatedLists).length) areas = loadAreas();
+  if (flags.fix && [...areas.values()].filter(joinRepeatedLists).length) areas = loadAreas();
   for (const area of areas.values()) {
     problems.push(...area.problems.map((problem) => `${areaFile(area.name)}: ${problem}`));
     if (/^(?:<{7}|>{7}|={7})(?: |$)/m.test(read(areaFile(area.name)))) problems.push(`${areaFile(area.name)}: marca de conflito de merge`);
@@ -3456,18 +3460,18 @@ commands.lint = async (rest, flags) => {
   if (prosaic) notes.push(`${plural(prosaic, 'área ainda é', 'áreas ainda são')} só texto corrido. A leitura mostra o trecho que fala do pedido; para virar regra com chave e prova, reescrever.mjs, do kit`);
   const index = buildIndex(areas);
   if (read('docs/INDEX.md').trim() !== index.trim()) {
-    if (flags.corrigir) write('docs/INDEX.md', index);
-    else strict.push(`docs/INDEX.md está desatualizado: ${TOOL} lint --corrigir`);
+    if (flags.fix) write('docs/INDEX.md', index);
+    else strict.push(`docs/INDEX.md está desatualizado: ${TOOL} lint --fix`);
   }
   const over = claims().filter((claim) => claim.over);
-  if (over.length && flags.corrigir) for (const { id } of over) fs.rmSync(at(claimFile(id)));
-  else notes.push(...over.map(({ id }) => `${claimFile(id)}: a SPEC já encerrou; lint --corrigir apaga o aviso`));
+  if (over.length && flags.fix) for (const { id } of over) fs.rmSync(at(claimFile(id)));
+  else notes.push(...over.map(({ id }) => `${claimFile(id)}: a SPEC já encerrou; lint --fix apaga o aviso`));
   strict.push(...lostDependencies());
-  const links = flags['sem-links'] ? { changed: new Map(), left: [] } : movedLinks();
+  const links = flags['no-links'] ? { changed: new Map(), left: [] } : movedLinks();
   notes.push(...leftLinks(links.left));
   for (const [file, text] of links.changed) {
-    if (flags.corrigir) write(file, text);
-    else strict.push(`${file}: tem link para uma SPEC que mudou de pasta: ${TOOL} lint --corrigir`);
+    if (flags.fix) write(file, text);
+    else strict.push(`${file}: tem link para uma SPEC que mudou de pasta: ${TOOL} lint --fix`);
   }
   if (!flags.ci && onProtected() && specDirs('active').length) problems.push(strayOpen(specDirs('active')));
   const specs = specDirs('active').map((id) => loadSpec('active', id));
@@ -3545,7 +3549,7 @@ commands.brief = async () => {
   if (others.length) lines.push(`em outras branches: ${others.slice(0, 8).map((spec) => `${spec.title} (${spec.branch})`).join('; ')}${others.length > 8 ? ` e mais ${others.length - 8}` : ''}`);
   const future = futureList();
   if (future.length) lines.push(`guardadas em docs/future: ${future.slice(0, 12).map((item) => item.name).join(', ')}${future.length > 12 ? ` e mais ${future.length - 12}` : ''}`);
-  lines.push(`Áreas (regras em docs/features/<área>.md; ${TOOL} contexto <área> mostra as de uma):`);
+  lines.push(`Áreas (regras em docs/features/<área>.md; ${TOOL} context <área> mostra as de uma):`);
   const map = (max) => [...areas.values()].map((area) => `- ${area.name}${area.rules.size ? ` (${plural(area.rules.size, 'regra', 'regras')})` : ''}: ${oneLine(area.summary, max)}`);
   const used = lines.join('\n').length;
   // Nenhuma área some do mapa: sem espaço para os resumos, eles encurtam; se ainda não couber, ficam os nomes.
@@ -3579,7 +3583,7 @@ commands.guarda = async () => {
   const targets = [input.file_path ?? input.notebook_path, ...patched].filter(Boolean);
   const reasons = targets.flatMap((target) => {
     const file = path.relative(root, path.resolve(root, target)).replace(/\\/g, '/');
-    if (file === 'docs/INDEX.md') return [`${file} é gerado: ${TOOL} lint --corrigir`];
+    if (file === 'docs/INDEX.md') return [`${file} é gerado: ${TOOL} lint --fix`];
     if (/^docs\/(?:archive|discard)\//.test(file)) return [`${file} é registro de SPEC encerrada. Mudança nova é SPEC nova`];
     if (/^docs\/active\/[^/]+\/\.estado\//.test(file)) return [`${file} é o lacre do contrato, e só a ferramenta grava ali: ${TOOL} status mostra o que falta`];
     return [];
@@ -3592,49 +3596,50 @@ commands.guarda = async () => {
 
 /** Formato e conferências de cada comando: o que alguém iria procurar no código. */
 const HELP = {
-  abrir: () => [
-    `${TOOL} abrir "<título curto>" --porte P|M|G --areas a,b [--pedido arquivo] [- <<'FIM']`,
+  open: () => [
+    `${TOOL} open "<título curto>" --size P|M|G --areas a,b [--request arquivo] [- <<'FIM']`,
     ...Object.entries(SIZES).map(([size, text]) => `  ${size}: ${text}`),
     'Cria a branch spec/<título> (se você está num ramo protegido) e docs/active/<SPEC>/main.md, e mostra as regras das áreas.',
     '- áreas: as do mapa (brief); "+nome" cria uma nova.',
-    '- pedido: entra sozinho, com as palavras do usuário. Se o hook que o guarda não roda aqui, mande o texto na entrada ou com --pedido.',
-    '- contrato: se você já sabe as linhas, mande na mesma entrada (formato em "ajuda contrato"), e ele já sai lacrado.',
+    '- pedido: entra sozinho, com as palavras do usuário. Se o hook que o guarda não roda aqui, mande o texto na entrada ou com --request.',
+    '- contrato: se você já sabe as linhas, mande na mesma entrada (formato em "help contract"), e ele já sai lacrado.',
     '- título igual a um nome de docs/future abre a demanda guardada.',
-    '- o que já estava alterado na pasta fica fora da SPEC; para incluir: abrir --inclui-alteracoes',
+    '- o que já estava alterado na pasta fica fora da SPEC; para incluir: open --include-changes',
   ],
-  contrato: () => [
+  contract: () => [
     ...contractHelp('G', 'area').slice(3),
     '',
     'O que cada linha faz no fechamento: nova e muda gravam o texto na área; remove tira de lá; vale não muda a regra, só exige a prova, e com "(suposto)" a sua interpretação vira decisão na área; entrega não vira regra.',
     'Confere: "nova" não pode existir na área; "muda", "vale" e "remove" precisam existir; "entrega" diz como conferir; no porte G há ## Desenho. As seções Fora, Desenho e Tarefas são livres e opcionais no P e no M.',
     'Mande quantas vezes quiser: linha com a mesma chave substitui a anterior, seção enviada substitui a seção inteira.',
   ],
-  mapa: () => [
-    `${TOOL} mapa <módulo> --ler <arquivo,arquivo>   o pedido pronto para um subagente ler esses arquivos e gravar o mapa`,
-    `${TOOL} mapa <módulo> - <<'FIM'                 grava o mapa na pasta da SPEC, e confere se cada arquivo:linha existe`,
-    `${TOOL} mapa [módulo]                           mostra os mapas`,
+  map: () => [
+    `${TOOL} map <módulo> --read <arquivo,arquivo>   o pedido pronto para um subagente ler esses arquivos e gravar o mapa`,
+    `${TOOL} map <módulo> - <<'FIM'                 grava o mapa na pasta da SPEC, e confere se cada arquivo:linha existe`,
+    `${TOOL} map [módulo]                           mostra os mapas`,
     'Para quando o código da demanda não cabe com folga num contexto só. O mapa sobrevive ao resumo do contexto, entra no recorte de cada tarefa e vai para o arquivo com a SPEC, onde a próxima demanda o encontra.',
   ],
-  tarefa: () => [`${TOOL} tarefa <n>`, 'O recorte de uma tarefa de ## Tarefas para um subagente: arquivos, regras, desenho, contexto das áreas e limites.'],
-  testar: () => [
-    `${TOOL} testar [arquivos] [--tudo] [--de-novo]`,
-    '- sem nada: provas do contrato, testes alterados, testes das áreas tocadas e dos módulos mudados, com tipos e lint ao lado. Teste lento (provas_lentas no manifesto) fica para o fechar.',
+  task: () => [`${TOOL} task <n>`, 'O recorte de uma tarefa de ## Tarefas para um subagente: arquivos, regras, desenho, contexto das áreas e limites.'],
+  test: () => [
+    `${TOOL} test [arquivos] [--all] [--again]`,
+    '- sem nada: provas do contrato, testes alterados, testes das áreas tocadas e dos módulos mudados, com tipos e lint ao lado. Teste lento (provas_lentas no manifesto) fica para o close.',
     '- com arquivos: só eles.',
-    '- --tudo: a suíte completa; não repete se já passou neste mesmo código (--de-novo força).',
+    '- --all: a suíte completa; não repete se já passou neste mesmo código (--again força).',
     'Diz o que falta provar. Com tudo provado, ou quase, quebra de propósito as linhas mudadas, em cópias da pasta, e conta as quebras que nenhum teste percebeu.',
-    `Prova é o teste que cita a chave da regra (area/regra) no título ou num comentário. Entrega manual se registra com: ${TOOL} provar <nome> "<o que você viu>"`,
+    `Prova é o teste que cita a chave da regra (area/regra) no título ou num comentário. Entrega manual se registra com: ${TOOL} prove <nome> "<o que você viu>"`,
   ],
-  provar: () => [`${TOOL} provar <entrega> "<passos e resultado>"`, 'Registra a conferência de uma linha "entrega ... | manual:". Regra se prova com teste, não aqui.'],
-  revisao: () => [
-    `${TOOL} revisao        o recorte para quem vai revisar`,
-    `${TOOL} revisao - <<'FIM'   registra os achados, um por linha: [bloqueia|importa|menor] arquivo:linha: o que acontece e quando`,
-    'Pedida no porte G, em área sensível (areas_sensiveis no manifesto), menos no P de até três linhas de contrato, e em mudança de mais de 400 linhas de código. Achado que bloqueia ou importa precisa de resposta no fechar.',
+  prove: () => [`${TOOL} prove <entrega> "<passos e resultado>"`, 'Registra a conferência de uma linha "entrega ... | manual:". Regra se prova com teste, não aqui.'],
+  review: () => [
+    `${TOOL} review        o recorte para quem vai revisar`,
+    `${TOOL} review - <<'FIM'   registra os achados, um por linha: [bloqueia|importa|menor] arquivo:linha: o que acontece e quando`,
+    'Pedida no porte G, em área sensível (areas_sensiveis no manifesto), menos no P de até três linhas de contrato, e em mudança de mais de 400 linhas de código. Achado que bloqueia ou importa precisa de resposta no close.',
   ],
-  fechar: () => [
-    `${TOOL} fechar [--mensagem "<commit>"] [--motivo "<por quê>"] [--instavel "<por quê>"] [--sem-memoria] [--sem-commit] - <<'FIM'`,
+  close: () => [
+    `${TOOL} close [--message "<commit>"] [--reason "<por quê>"] [--flaky "<por quê>"] [--no-memory] [--no-commit] - <<'FIM'`,
     '- area decisão nome-curto: o que foi escolhido e o que se perde com isso',
     '- area armadilha nome-curto: o que engana quem mexe aqui',
     '- area rejeitado nome-curto: caminho descartado e por quê',
+    '- projeto decisão fluxo-nome: caminho entre áreas que nasceu ou mudou (a → b → c), e o que acontece se uma ponta falha',
     '- area esquecer nome-antigo: por que a anotação deixou de valer',
     '- area resumo: ...            (obrigatório em área nova; também dá para mandar arquivos: e palavras:)',
     'achado 1: corrigido em src/a.js',
@@ -3643,102 +3648,112 @@ const HELP = {
     'As regras do contrato vão sozinhas para as áreas, e arquivo novo entra sozinho no mapa da área. Não edite docs/features nem docs/INDEX.md para isso.',
     'Confere tudo antes de gravar, e lista todas as pendências de uma vez:',
     '- cada linha nova, muda ou vale tem teste que cita a chave; regra removida não é mais citada; entrega tem a conferência registrada ou o comando passando;',
-    '- o diff e os documentos não têm segredo, nem o código marca de conflito, debugger ou .only; teste desligado, verificação a menos, aviso silenciado ou arquivo temporário pede --motivo;',
-    '- regra mudada (muda) tem linha nova no teste que a cita; se só a redação mudou, --motivo;',
+    '- o diff e os documentos não têm segredo, nem o código marca de conflito, debugger ou .only; teste desligado, verificação a menos, aviso silenciado ou arquivo temporário pede --reason;',
+    '- regra mudada (muda) tem linha nova no teste que a cita; se só a redação mudou, --reason;',
     '- todo requisito numerado do pedido (RF-1) aparece numa linha do contrato ou em ## Fora;',
     '- achados da revisão respondidos, quando ela foi pedida;',
-    '- nos portes M e G há memória registrada, ou --sem-memoria;',
+    '- nos portes M e G há memória registrada, ou --no-memory;',
     '- ninguém mudou as mesmas regras na base enquanto isso;',
     '- os testes percebem o código quebrado de propósito: quebra que passou aparece uma vez, e repetir o comando aceita;',
-    '- suíte completa, tipos e lint passam (não roda de novo se já passaram neste código). O que falha roda sozinho uma vez: passou, e já existia antes da SPEC, é instável, e --instavel fecha sem repetir a suíte.',
-    'Grava áreas, índice e docs/archive, e faz um commit só com o código da SPEC e os docs. --mensagem é o commit inteiro, com rodapé de coautoria se você usa; a linha "Spec: ..." entra sozinha.',
+    '- suíte completa, tipos e lint passam (não roda de novo se já passaram neste código). O que falha roda sozinho uma vez: passou, e já existia antes da SPEC, é instável, e --flaky fecha sem repetir a suíte.',
+    'Grava áreas, índice e docs/archive, e faz um commit só com o código da SPEC e os docs. --message é o commit inteiro, com rodapé de coautoria se você usa; a linha "Spec: ..." entra sozinha.',
   ],
-  adiar: () => [`${TOOL} adiar <chave> --cita "<frase do usuário, palavra por palavra>"`, 'Tira uma linha do contrato e a guarda em docs/future; com --de-vez, quando ele não a quer mais, não guarda. Só vale com a palavra dele: a frase é conferida com o que ele digitou.'],
-  guardar: () => [`${TOOL} guardar <slug> [--depende outro-slug] [--ordem 1] - <<'FIM'`, 'o que é, para quem, e o que o pedido diz sobre isso', 'FIM', `Fica em docs/future/<slug>.md. Para começar: ${TOOL} abrir <slug>`],
-  descartar: () => [`${TOOL} descartar --motivo "<razão>"`, 'Encerra a SPEC sem fechar. O código fica como está; a seção Memória dela vai para as áreas.'],
-  pausar: () => [`${TOOL} pausar "<onde parou e o que vem depois>"`, 'Commita o trabalho na branch da SPEC, com a nota. Quem voltar vê a nota no início da sessão.'],
-  avisar: () => [`${TOOL} avisar`, 'Anuncia a SPEC na branch principal, em docs/claims/<SPEC>.md, para quem trabalha em outro clone ou máquina. Monta o commit e mostra o push; quem publica é você, com o ok do usuário.', 'O abrir recusa a demanda que já tem aviso. O fechar e o descartar apagam o aviso.'],
+  postpone: () => [`${TOOL} postpone <chave> --quote "<frase do usuário, palavra por palavra>"`, 'Tira uma linha do contrato e a guarda em docs/future; com --drop, quando ele não a quer mais, não guarda. Só vale com a palavra dele: a frase é conferida com o que ele digitou.'],
+  save: () => [`${TOOL} save <slug> [--depends outro-slug] [--order 1] - <<'FIM'`, 'o que é, para quem, e o que o pedido diz sobre isso', 'FIM', `Fica em docs/future/<slug>.md. Para começar: ${TOOL} open <slug>`],
+  discard: () => [`${TOOL} discard --reason "<razão>"`, 'Encerra a SPEC sem fechar. O código fica como está; a seção Memória dela vai para as áreas.'],
+  pause: () => [`${TOOL} pause "<onde parou e o que vem depois>"`, 'Commita o trabalho na branch da SPEC, com a nota. Quem voltar vê a nota no início da sessão.'],
+  announce: () => [`${TOOL} announce`, 'Anuncia a SPEC na branch principal, em docs/claims/<SPEC>.md, para quem trabalha em outro clone ou máquina. Monta o commit e mostra o push; quem publica é você, com o ok do usuário.', 'O open recusa a demanda que já tem aviso. O close e o discard apagam o aviso.'],
   status: () => [`${TOOL} status`, 'Pedido, contrato com o que já tem prova, código alterado, próximo passo, SPECs em outras branches e demandas guardadas.'],
-  contexto: () => [`${TOOL} contexto <área,área | assunto>`, 'Regras, decisões, armadilhas e arquivos das áreas. A área "projeto", se existir, vem sempre junto. Com um assunto (ou SPEC aberta), traz também os trechos das SPECs encerradas que falam dele.'],
-  anotar: () => [`${TOOL} anotar "decisão: <o que foi escolhido, e por quê>"`, `Tipos: ${NOTE_KINDS.join(', ')}. Várias de uma vez, uma por linha, com "-" e a entrada.`, 'Vai para o journal.md da SPEC, que segue com ela para o arquivo. Entram sozinhos: o que o usuário escreveu ou respondeu, as frases que explicam algo nas suas respostas e nas dos subagentes, mudança de contrato, adiamento e pausa.'],
-  links: () => [`${TOOL} links <SPEC>`, 'Para SPEC fechada sem o specctl: leva para o arquivo os links dos outros documentos. O fechar já faz isso sozinho.'],
-  porque: () => [`${TOOL} porque <area/regra>`, 'De onde veio a regra: as SPECs que a criaram ou mudaram, com as linhas do contrato, do fechamento e do journal que falam dela.'],
-  buscar: () => [`${TOOL} buscar <termos>`, 'Procura em todo o docs/ (áreas, SPECs encerradas, demandas guardadas, guias) e devolve os trechos que mais falam disso, com arquivo e linhas.'],
-  lint: () => [`${TOOL} lint [--corrigir] [--ci --base origin/main]`, 'Confere o formato das áreas, o índice e se cada "Depende de" aponta para demanda ou SPEC que existe. --corrigir refaz o índice.', '--ci transforma em erro o aviso de índice e de dependência, e barra SPEC aberta, código sem SPEC e, na SPEC que fechou desde a base, regra sem teste ou que não chegou à área.'],
+  context: () => [`${TOOL} context <área,área | assunto>`, 'Regras, decisões, armadilhas e arquivos das áreas. A área "projeto", se existir, vem sempre junto. Com um assunto (ou SPEC aberta), traz também os trechos das SPECs encerradas que falam dele.'],
+  note: () => [`${TOOL} note "decisão: <o que foi escolhido, e por quê>"`, `Tipos: ${NOTE_KINDS.join(', ')}. Várias de uma vez, uma por linha, com "-" e a entrada.`, 'Vai para o journal.md da SPEC, que segue com ela para o arquivo. Entram sozinhos: o que o usuário escreveu ou respondeu, as frases que explicam algo nas suas respostas e nas dos subagentes, mudança de contrato, adiamento e pausa.'],
+  links: () => [`${TOOL} links <SPEC>`, 'Para SPEC fechada sem o specctl: leva para o arquivo os links dos outros documentos. O close já faz isso sozinho.'],
+  why: () => [`${TOOL} why <area/regra>`, 'De onde veio a regra: as SPECs que a criaram ou mudaram, com as linhas do contrato, do fechamento e do journal que falam dela.'],
+  search: () => [`${TOOL} search <termos>`, 'Procura em todo o docs/ (áreas, SPECs encerradas, demandas guardadas, guias) e devolve os trechos que mais falam disso, com arquivo e linhas.'],
+  lint: () => [`${TOOL} lint [--fix] [--ci --base origin/main]`, 'Confere o formato das áreas, o índice e se cada "Depende de" aponta para demanda ou SPEC que existe. --fix refaz o índice.', '--ci transforma em erro o aviso de índice e de dependência, e barra SPEC aberta, código sem SPEC e, na SPEC que fechou desde a base, regra sem teste ou que não chegou à área.'],
 };
 
-commands.ajuda = async (rest) => {
+commands.help = async (rest) => {
   const name = ALIASES[rest[0]] ?? rest[0];
   if (HELP[name]) return say(HELP[name]());
   say(
     `specctl ${VERSION}: ${TOOL} <comando>`,
     '',
     'ciclo:',
-    '  abrir "<título>" --porte P|M|G --areas a,b    cria a branch e a SPEC, e mostra as regras das áreas',
-    '  contrato -                      recebe, confere e lacra o contrato (também Desenho, Fora e Tarefas)',
-    '  mapa [módulo] [--ler arquivos]  mapa do código, feito por subagentes quando ele não cabe no seu contexto',
-    '  tarefa <n>                      recorte de uma tarefa, para um subagente',
-    '  testar [arquivos] [--tudo]      só o que a mudança afeta; --tudo roda a suíte, sem repetir código já aprovado',
-    '  provar <chave> "<evidência>"    registra uma conferência manual',
-    '  anotar "decisão: <o quê, e por quê>"   guarda no journal da SPEC o que explica o caminho',
-    '  revisao [-]                     recorte para o revisor, ou registro dos achados',
-    '  fechar - [--mensagem "..."]     confere tudo, atualiza as áreas, arquiva e commita',
+    '  open "<título>" --size P|M|G --areas a,b    cria a branch e a SPEC, e mostra as regras das áreas',
+    '  contract -                      recebe, confere e lacra o contrato (também Desenho, Fora e Tarefas)',
+    '  map [módulo] [--read arquivos]  mapa do código, feito por subagentes quando ele não cabe no seu contexto',
+    '  task <n>                        recorte de uma tarefa, para um subagente',
+    '  test [arquivos] [--all]         só o que a mudança afeta; --all roda a suíte, sem repetir código já aprovado',
+    '  prove <chave> "<evidência>"     registra uma conferência manual',
+    '  note "decisão: <o quê, e por quê>"   guarda no journal da SPEC o que explica o caminho',
+    '  review [-]                      recorte para o revisor, ou registro dos achados',
+    '  close - [--message "..."]       confere tudo, atualiza as áreas, arquiva e commita',
     '',
     'gestão:',
-    '  status | pausar "<nota>" | descartar --motivo "..."',
-    '  adiar <chave> --cita "<frase do usuário>"   só ele reduz o contrato',
-    '  guardar <slug> -                demanda para depois, em docs/future',
-    '  avisar                          anuncia a SPEC na branch principal, para os outros clones',
+    '  status | pause "<nota>" | discard --reason "..."',
+    '  postpone <chave> --quote "<frase do usuário>"   só ele reduz o contrato',
+    '  save <slug> -                   demanda para depois, em docs/future',
+    '  announce                        anuncia a SPEC na branch principal, para os outros clones',
     '',
     'consulta:',
-    '  contexto <áreas ou assunto> | porque <area/regra> | buscar <termos> | lint [--corrigir] [--ci --base origin/main]',
+    '  context <áreas ou assunto> | why <area/regra> | search <termos> | lint [--fix] [--ci --base origin/main]',
     '',
-    `Formato e tudo o que um comando confere: ${TOOL} ajuda <comando>. Está tudo lá; não precisa abrir o código.`,
+    `Formato e tudo o que um comando confere: ${TOOL} help <comando>. Está tudo lá; não precisa abrir o código.`,
   );
   return 0;
 };
 
 // ───────────────────────────────────────────── entrada
 
-const ALIASES = { new: 'abrir', open: 'abrir', contract: 'contrato', task: 'tarefa', verify: 'testar', test: 'testar', review: 'revisao', 'revisão': 'revisao', close: 'fechar', retomar: 'status', next: 'status', search: 'buscar', map: 'mapa', help: 'ajuda', '--help': 'ajuda', '-h': 'ajuda' };
-const SWITCHES = new Set(['tudo', 'de-novo', 'inclui-alteracoes', 'sem-memoria', 'sem-commit', 'sem-links', 'corrigir', 'ci']);
+/** Os nomes em português são os primeiros da v5, e o resto vem da v4: continuam valendo, mas a ferramenta só ensina os novos. */
+const ALIASES = {
+  abrir: 'open', contrato: 'contract', mapa: 'map', tarefa: 'task', testar: 'test', provar: 'prove', anotar: 'note', revisao: 'review', 'revisão': 'review', fechar: 'close',
+  adiar: 'postpone', guardar: 'save', descartar: 'discard', pausar: 'pause', avisar: 'announce', contexto: 'context', porque: 'why', buscar: 'search', ajuda: 'help', retomar: 'status',
+  new: 'open', verify: 'test', next: 'status', '--help': 'help', '-h': 'help',
+};
+const OLD_FLAGS = {
+  porte: 'size', pedido: 'request', 'inclui-alteracoes': 'include-changes', motivo: 'reason', aprovado: 'approved', ler: 'read', tudo: 'all', 'de-novo': 'again', mensagem: 'message',
+  instavel: 'flaky', 'sem-memoria': 'no-memory', 'sem-commit': 'no-commit', cita: 'quote', 'de-vez': 'drop', depende: 'depends', ordem: 'order', corrigir: 'fix', 'sem-links': 'no-links',
+};
+const SWITCHES = new Set(['all', 'again', 'include-changes', 'no-memory', 'no-commit', 'no-links', 'fix', 'ci']);
 
 export function parseArgs(argv) {
   const flags = {};
   const rest = [];
   for (let index = 0; index < argv.length; index++) {
     const match = /^--([a-z-]+)(?:=([\s\S]*))?$/.exec(argv[index]);
+    const name = match && (OLD_FLAGS[match[1]] ?? match[1]);
     if (!match) rest.push(argv[index]);
-    else if (match[2] !== undefined) flags[match[1]] = match[2];
-    else if (SWITCHES.has(match[1]) || argv[index + 1] === undefined || argv[index + 1].startsWith('--')) flags[match[1]] = true;
-    else flags[match[1]] = argv[++index];
+    else if (match[2] !== undefined) flags[name] = match[2];
+    else if (SWITCHES.has(name) || argv[index + 1] === undefined || argv[index + 1].startsWith('--')) flags[name] = true;
+    else flags[name] = argv[++index];
   }
   return { flags, rest };
 }
 
 const FLAGS = {
-  abrir: ['porte', 'areas', 'pedido', 'inclui-alteracoes'],
-  contrato: ['motivo', 'aprovado'],
-  mapa: ['ler'],
-  testar: ['tudo', 'de-novo'],
-  fechar: ['motivo', 'mensagem', 'instavel', 'sem-memoria', 'sem-commit'],
-  adiar: ['cita', 'de-vez'],
-  guardar: ['depende', 'ordem'],
-  descartar: ['motivo'],
-  pausar: ['sem-commit'],
-  lint: ['corrigir', 'ci', 'base', 'sem-links'],
+  open: ['size', 'areas', 'request', 'include-changes'],
+  contract: ['reason', 'approved'],
+  map: ['read'],
+  test: ['all', 'again'],
+  close: ['reason', 'message', 'flaky', 'no-memory', 'no-commit'],
+  postpone: ['quote', 'drop'],
+  save: ['depends', 'order'],
+  discard: ['reason'],
+  pause: ['no-commit'],
+  lint: ['fix', 'ci', 'base', 'no-links'],
 };
 
 /** Comandos que passam o que foi dito para o journal. Os outros só leem. */
-const TELLS = new Set(['contrato', 'testar', 'revisao', 'anotar', 'adiar', 'pausar', 'fechar', 'descartar']);
+const TELLS = new Set(['contract', 'test', 'review', 'note', 'postpone', 'pause', 'close', 'discard']);
 
 async function main(argv) {
-  const [given = 'ajuda', ...others] = argv;
+  const [given = 'help', ...others] = argv;
   if (given === '--version') return say(`specctl ${VERSION}`);
   const name = ALIASES[given] ?? given;
   const hook = ['brief', 'ouvir', 'guarda'].includes(name);
-  if (!commands[name]) fail(`comando desconhecido: ${given}. Parecidos: ${closest(given, Object.keys(commands), 0.3).join(', ') || 'nenhum'}. Lista: ${TOOL} ajuda`);
-  if (name === 'ajuda') return commands.ajuda(others);
+  if (!commands[name]) fail(`comando desconhecido: ${given}. Parecidos: ${unique(closest(given, [...Object.keys(commands), ...Object.keys(ALIASES)], 0.3).map((near) => ALIASES[near] ?? near)).join(', ') || 'nenhum'}. Lista: ${TOOL} help`);
+  if (name === 'help') return commands.help(others);
   if (!root) return hook ? 0 : fail(`não achei ${MANIFEST} daqui para cima: rode na pasta do projeto`);
   const { flags, rest } = parseArgs(others);
   if (!hook) {

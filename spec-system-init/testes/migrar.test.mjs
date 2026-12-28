@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { parseArea } from '../templates/scripts/specctl.mjs';
-import { cleanEntry, futureText, migrate, migrateArea, oldVersion, readArchitecture, readNote, readPrinciples } from '../scripts/migrar.mjs';
+import { cleanEntry, futureText, migrate, migrateArea, oldVersion, readArchitecture, readNote, readPrinciples, programSaysMore, roadmapSaysMore } from '../scripts/migrar.mjs';
 import { has, lacks, run } from './apoio.mjs';
 
 const AREA_V4 = `# Feature: pedidos
@@ -197,7 +197,7 @@ describe('projeto inteiro', { concurrency: 3 }, () => {
       has(status.out, 'primeira', 'segunda (espera primeira)');
       await run('git', ['add', '-A'], { cwd: root });
       await run('git', ['commit', '-qm', 'v5'], { cwd: root });
-      const opened = await run('node', ['scripts/specctl.mjs', 'abrir', 'primeira', '--porte', 'P', '--areas', 'pedidos'], { cwd: root });
+      const opened = await run('node', ['scripts/specctl.mjs', 'open', 'primeira', '--size', 'P', '--areas', 'pedidos'], { cwd: root });
       assert.equal(opened.code, 0, opened.out);
       has(opened.out, 'src/fila/**', '[Zona protegida, linhas', 'Não mexa em src/legado.');
     } finally {
@@ -244,7 +244,7 @@ describe('projeto inteiro', { concurrency: 3 }, () => {
       assert.ok(removals.includes('docs/active/SPEC-20260401-0900-expresso'));
       has(notes.join('\n'), 'CLAUDE.md: 1 seção ainda fala do processo antigo; acerte ou tire: SPECs', 'ainda são citados em: Makefile', 'docs/RULES.md saiu');
       lacks(notes.join('\n'), 'em outras branches');
-      const found = await run('node', ['scripts/specctl.mjs', 'contexto', 'conta', 'do', 'frete', 'por', 'quilo'], { cwd: root });
+      const found = await run('node', ['scripts/specctl.mjs', 'context', 'conta', 'do', 'frete', 'por', 'quilo'], { cwd: root });
       has(found.out, '## frete: Entrega por peso', '| por quilo | não |');
       has((await run('node', ['scripts/specctl.mjs', 'lint'], { cwd: root })).out, 'sem erros');
     } finally {
@@ -279,6 +279,57 @@ describe('projeto inteiro', { concurrency: 3 }, () => {
       has(migrate(root).notes.join('\n'), `aviso mantido em docs/claims: ${flying}`);
       assert.deepEqual(fs.readdirSync(path.join(root, 'docs/claims')), [`${flying}.md`]);
       has((await run('node', ['scripts/specctl.mjs', 'status'], { cwd: root })).out, `- Prazo (feature/prazo): ${flying}`);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  it('SPEC em desenvolvimento noutra branch segue avisada mesmo com a pasta dela ainda em docs/future', async () => {
+    const flying = 'SPEC-20260301-0900-primeira';
+    const root = await oldProject({ ...V4, [`docs/claims/${flying}.md`]: `# Claim — ${flying}\n\n**SPEC:** ${flying}\n**Título:** Primeira\n**Owner:** @ana\n**Branch:** feature/primeira\n` });
+    try {
+      assert.ok(fs.existsSync(path.join(root, 'docs/future', flying)), 'o cenário precisa da pasta em future');
+      has(migrate(root).notes.join('\n'), `aviso mantido em docs/claims: ${flying}`);
+      const status = (await run('node', ['scripts/specctl.mjs', 'status'], { cwd: root })).out;
+      has(status, `- Primeira (feature/primeira): ${flying}`);
+      lacks(status, '- primeira:');
+      const again = await run('node', ['scripts/specctl.mjs', 'open', 'primeira', '--size', 'P', '--areas', 'pedidos'], { cwd: root });
+      assert.equal(again.code, 1, again.out);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  it('o que o programa diz além da lista de SPECs não se perde', async () => {
+    const list = '# Programa: loja\n\n**Owner:** @ana\n\n- SPEC-20260301-0900-primeira | depende de: —\n- SPEC-20260302-0900-segunda | depende de: SPEC-20260301-0900-primeira\n';
+    assert.equal(programSaysMore(list), false);
+    assert.equal(programSaysMore(`${list}- back:SPEC-20260303-0900-api | depende de: loja:SPEC-20260301-0900-primeira, SPEC-20260302-0900-segunda\n`), false);
+    assert.equal(programSaysMore(list.replace('primeira\n', 'primeira (só o esquema)\n').replace('de: SPEC-20260301-0900-primeira', 'de: SPEC-20260301-0900-primeira (só o esquema)')), true);
+    const root = await oldProject({ ...V4, 'docs/programs/loja.md': `${list}\n## Decisões\n\n- A loja antiga sai 30 dias depois. Ver [a segunda](../future/SPEC-20260302-0900-segunda/main.md).\n`, 'docs/programs/mapa.png': 'x' });
+    try {
+      const { notes } = migrate(root);
+      const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
+      has(read('docs/guides/programas/loja.md'), 'A loja antiga sai 30 dias depois. Ver [a segunda](../../future/segunda.md)', '| depende de: SPEC-20260301-0900-primeira', 'estão em cada demanda de docs/future');
+      has(read('docs/future/segunda.md'), '**Depende de:** primeira');
+      has(notes.join('\n'), 'foi para docs/guides/programas/loja.md', 'ficaram onde estavam: docs/programs/mapa.png');
+      assert.deepEqual(fs.readdirSync(path.join(root, 'docs/programs')), ['mapa.png']);
+      has((await run('node', ['scripts/specctl.mjs', 'search', 'loja', 'antiga', 'sai'], { cwd: root })).out, 'docs/guides/programas/loja.md');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  it('anotação no roadmap também não se perde; lista pura não vira arquivo', async () => {
+    assert.equal(roadmapSaysMore(V4['docs/ROADMAP.md']), false);
+    assert.equal(roadmapSaysMore(''), false);
+    const root = await oldProject({ ...V4, 'docs/ROADMAP.md': `${V4['docs/ROADMAP.md']}3. Frete internacional, depois de março. Ver [loja](programs/loja.md), [outros](PROGRAMS.md) e [a segunda](future/SPEC-20260302-0900-segunda/main.md)\n`, 'docs/PROGRAMS.md': '# P\n', 'docs/guides/roadmap.md': '# Guia que já existia\n' });
+    try {
+      has(migrate(root).notes.join('\n'), 'foi para docs/guides/roadmap-v4.md');
+      const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
+      has(read('docs/guides/roadmap-v4.md'), 'Frete internacional, depois de março. Ver loja, outros e [a segunda](../future/segunda.md)');
+      assert.equal(read('docs/guides/roadmap.md'), '# Guia que já existia\n');
+      has(read('docs/future/segunda.md'), '**Ordem:** 1');
+      assert.equal(fs.existsSync(path.join(root, 'docs/ROADMAP.md')), false);
     } finally {
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }

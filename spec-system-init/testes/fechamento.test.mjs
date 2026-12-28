@@ -11,11 +11,11 @@ describe('fechamento', { concurrency: 5 }, () => {
     p.prove('pedidos/limite-itens');
     p.write('test/pedidos.test.js', "import test from 'node:test';\ntest('nada', () => {});\n");
     p.write('src/minimo.js', 'export const minimo = 1;\n');
-    const early = await p.sdd(['fechar', '--motivo', 'a regra saiu']);
+    const early = await p.sdd(['close', '--reason', 'a regra saiu']);
     assert.equal(early.code, 1);
     has(early.out, 'tela: confira e registre');
-    assert.equal((await p.sdd(['provar', 'tela', 'abri a tela e vi o total certo'])).code, 0);
-    const { code, out } = await p.sdd(['fechar', '--motivo', 'a regra saiu', '--mensagem', 'feat: mínimo', '-'], '- pedidos decisão sem-fila: nada de fila\n- pedidos armadilha: o total chega como texto\n- pedidos palavras: mínimo\n');
+    assert.equal((await p.sdd(['prove', 'tela', 'abri a tela e vi o total certo'])).code, 0);
+    const { code, out } = await p.sdd(['close', '--reason', 'a regra saiu', '--message', 'feat: mínimo', '-'], '- pedidos decisão sem-fila: nada de fila\n- pedidos armadilha: o total chega como texto\n- pedidos palavras: mínimo\n');
     assert.equal(code, 0, out);
     has(out, 'decidido sem ele, pedidos/limite-itens: no máximo 5 itens', 'src/minimo.js: entrou no mapa de arquivos de pedidos');
 
@@ -36,10 +36,10 @@ describe('fechamento', { concurrency: 5 }, () => {
   caso('a linha da SPEC entra no mesmo rodapé da coautoria, que o git continua lendo', async (p) => {
     p.setManifest({ commit_rodape: ['Reviewed-by: Bia <bia@example.com>'] });
     await p.git('commit', '-qam', 'rodapé');
-    const id = await p.spec(['Mínimo', '--porte', 'P', '--areas', 'pedidos'], NOVA);
+    const id = await p.spec(['Mínimo', '--size', 'P', '--areas', 'pedidos'], NOVA);
     p.prove('pedidos/minimo-um-item');
     const message = 'feat: mínimo\r\n\r\nNota: um item já basta.\r\n\r\nCo-Authored-By: Ana <ana@example.com>';
-    const { code, out } = await p.sdd(['fechar', '--mensagem', message]);
+    const { code, out } = await p.sdd(['close', '--message', message]);
     assert.equal(code, 0, out);
     assert.equal(await p.git('log', '-1', '--format=%B'), `feat: mínimo\n\nNota: um item já basta.\n\nSpec: ${id}\nCo-Authored-By: Ana <ana@example.com>\nReviewed-by: Bia <bia@example.com>`);
     assert.equal((await p.git('log', '-1', '--format=%(trailers:only)')).split('\n').length, 3);
@@ -49,9 +49,9 @@ describe('fechamento', { concurrency: 5 }, () => {
     p.write('docs/future/de-ideia.md', '# Ideia\n\nMínimo de itens\n\nId na versão antiga: SPEC-20261115-1952-ideia-ate-entrega\n');
     await p.git('add', '-A');
     await p.git('commit', '-qm', 'demanda');
-    has((await p.sdd(['abrir', 'de-ideia', '--porte', 'P', '--areas', 'pedidos', '-'], NOVA)).out, 'SPEC-20261115-1952-ideia-ate-entrega');
+    has((await p.sdd(['open', 'de-ideia', '--size', 'P', '--areas', 'pedidos', '-'], NOVA)).out, 'SPEC-20261115-1952-ideia-ate-entrega');
     p.prove('pedidos/minimo-um-item');
-    const { code, out } = await p.sdd(['fechar']);
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 0, out);
     assert.equal(await p.git('ls-files', 'docs/future'), '');
     assert.equal(await p.git('status', '--short'), '');
@@ -59,11 +59,11 @@ describe('fechamento', { concurrency: 5 }, () => {
 
   caso('o que se decidiu numa linha "vale" não fica só na SPEC arquivada', async (p) => {
     const decided = 'vale frete/pesado-custa-mais: pedido com 5 kg exatos paga o preço menor (suposto)\n';
-    const id = await p.spec(['Mínimo', '--porte', 'P', '--areas', 'pedidos'], NOVA);
-    const { out: sealed } = await p.sdd(['contrato', '-'], `${decided}vale pedidos/limite-itens: segue em 3\n`);
+    const id = await p.spec(['Mínimo', '--size', 'P', '--areas', 'pedidos'], NOVA);
+    const { out: sealed } = await p.sdd(['contract', '-'], `${decided}vale pedidos/limite-itens: segue em 3\n`);
     has(sealed, 'viram decisão na área quando a SPEC fechar');
     for (const key of ['pedidos/minimo-um-item', 'pedidos/limite-itens', 'frete/pesado-custa-mais']) p.prove(key);
-    const { code, out } = await p.sdd(['fechar', '-'], '- pedidos armadilha total-em-texto: o total chega como texto\n');
+    const { code, out } = await p.sdd(['close', '-'], '- pedidos armadilha total-em-texto: o total chega como texto\n');
     assert.equal(code, 0, out);
     has(out, 'frete (decisão pesado-custa-mais-em-minimo)', 'armadilha total-em-texto');
     const [rules, decisions] = p.read('docs/features/frete.md').split('## Decisões');
@@ -73,9 +73,9 @@ describe('fechamento', { concurrency: 5 }, () => {
   });
 
   caso('regra antiga citada num teste novo entra no registro, sem linha no contrato', async (p) => {
-    const id = await p.spec(['Mínimo', '--porte', 'P', '--areas', 'pedidos'], NOVA);
+    const id = await p.spec(['Mínimo', '--size', 'P', '--areas', 'pedidos'], NOVA);
     p.write('test/minimo.test.js', "import assert from 'node:assert/strict';\nimport test from 'node:test';\n\n// frete/pesado-custa-mais, pedidos/nao-existe\ntest('pedidos/minimo-um-item: pedido vazio é recusado', () => {\n  assert.ok(true);\n});\n");
-    const { code, out } = await p.sdd(['fechar', '--sem-memoria']);
+    const { code, out } = await p.sdd(['close', '--no-memory']);
     assert.equal(code, 0, out);
     has(p.read(`docs/archive/${id}/main.md`), '- Contrato: 1 de 1 com prova\n- Regras que já valiam e ganharam teste: frete/pesado-custa-mais\n');
   });
@@ -85,28 +85,28 @@ describe('fechamento', { concurrency: 5 }, () => {
       'vale frete/pesado-custa-mais: a devolução não recalcula o frete do pedido, e o frete grátis continua grátis mesmo que a mercadoria que ficou com o cliente não chegue ao mínimo (suposto)',
       'vale pedidos/limite-itens: o pedido continua com o mesmo status depois da devolução, mesmo quando todos os itens já voltaram para o estoque (suposto)',
     ];
-    await p.spec(['Devolução', '--porte', 'P', '--areas', 'pedidos'], `${vale.join('\n')}\n`);
+    await p.spec(['Devolução', '--size', 'P', '--areas', 'pedidos'], `${vale.join('\n')}\n`);
     for (const key of ['frete/pesado-custa-mais', 'pedidos/limite-itens']) p.prove(key);
-    const { code, out } = await p.sdd(['fechar', '-'], '- pedidos decisão data-fica-interna: só a listagem que alimenta o relatório traz a data; a resposta e as rotas seguem o combinado com o front, que não tem data. Trade-off: o cliente não sabe quando foi a devolução até o contrato mudar\n');
+    const { code, out } = await p.sdd(['close', '-'], '- pedidos decisão data-fica-interna: só a listagem que alimenta o relatório traz a data; a resposta e as rotas seguem o combinado com o front, que não tem data. Trade-off: o cliente não sabe quando foi a devolução até o contrato mudar\n');
     assert.equal(code, 0, out);
     has(out, 'decisão data-fica-interna', 'decisão pesado-custa-mais-em-devolucao', 'decisão limite-itens-em-devolucao');
   });
 
   caso('decisão já contada no fechamento não entra duas vezes', async (p) => {
-    await p.spec(['Mínimo', '--porte', 'P', '--areas', 'pedidos'], `${NOVA}vale frete/pesado-custa-mais: pedido com 5 kg exatos paga o preço menor (suposto)\n`);
+    await p.spec(['Mínimo', '--size', 'P', '--areas', 'pedidos'], `${NOVA}vale frete/pesado-custa-mais: pedido com 5 kg exatos paga o preço menor (suposto)\n`);
     for (const key of ['pedidos/minimo-um-item', 'frete/pesado-custa-mais']) p.prove(key);
-    const { code, out } = await p.sdd(['fechar', '-'], '- frete decisão cinco-quilos: pedido com 5 kg exatos paga o preço menor, como o usuário pediu\n');
+    const { code, out } = await p.sdd(['close', '-'], '- frete decisão cinco-quilos: pedido com 5 kg exatos paga o preço menor, como o usuário pediu\n');
     assert.equal(code, 0, out);
     has(p.read('docs/features/frete.md'), 'cinco-quilos');
     lacks(p.read('docs/features/frete.md'), 'pesado-custa-mais-em');
   });
 
   caso('D13: recusado, não grava nada e lista todas as pendências', async (p) => {
-    await p.sdd(['abrir', 'um', '--porte', 'M', '--areas', 'pedidos']);
-    await p.sdd(['contrato', '-'], NOVA);
+    await p.sdd(['open', 'um', '--size', 'M', '--areas', 'pedidos']);
+    await p.sdd(['contract', '-'], NOVA);
     p.write('test/x.test.js', "import test from 'node:test';\ntest.only('só este', () => {});\n");
     const before = await p.git('stash', 'create');
-    const { code, out } = await p.sdd(['fechar', '-'], '- pedidos decisao: vale guardar\n- linha qualquer\n');
+    const { code, out } = await p.sdd(['close', '-'], '- pedidos decisao: vale guardar\n- linha qualquer\n');
     assert.equal(code, 1, before);
     has(out, 'nenhum teste cita', '.only esconde os outros', 'linha de memória fora do formato', 'nada foi gravado');
     assert.deepEqual(p.list('docs/archive'), []);
@@ -118,34 +118,34 @@ describe('fechamento', { concurrency: 5 }, () => {
     await p.spec(undefined, `${NOVA}nova pedidos/maximo-dez: no máximo 10\n`);
     p.prove('pedidos/minimo-um-item');
     p.patch('test/pedidos-minimo-um-item.test.js', 'assert.ok(true)', "assert.equal('obtido', 'esperado')");
-    const { code, out } = await p.sdd(['fechar']);
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 1, out);
     has(out, 'testes do que mudou', 'FALHOU', "'esperado'", 'pedidos/maximo-dez: nenhum teste cita', 'nada foi gravado');
     lacks(out, 'suíte completa', 'desafio');
   });
 
-  caso('o que o testar acabou de passar, o fechar não roda de novo', async (p) => {
+  caso('o que o test acabou de passar, o close não roda de novo', async (p) => {
     p.write('conta.mjs', "import fs from 'node:fs';\nfs.appendFileSync('.git/contagem', process.argv[2]);\nconsole.log('1 passed');\n");
     p.setManifest({ comandos: { suite: 'node conta.mjs S', arquivo: 'node conta.mjs p {arquivos}' } });
     await p.git('add', '-A');
     await p.git('commit', '-qm', 'conta');
     await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');
-    await p.sdd(['testar']);
-    const { code, out } = await p.sdd(['fechar']);
+    await p.sdd(['test']);
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 0, out);
     assert.equal(p.read('.git/contagem'), 'pS');
   });
 
-  caso('com área dividida em partes, o índice do fechar é o que o lint do CI espera', async (p) => {
+  caso('com área dividida em partes, o índice do close é o que o lint do CI espera', async (p) => {
     p.write('docs/features/pedidos/entrega.md', p.read('docs/features/frete.md').replace('# Feature: frete', '# Feature: pedidos / entrega').replace(/^- \*\*pesado.*\n/m, '').replaceAll('src/frete.js, test/frete.test.js', 'src/entrega.js'));
     p.write('src/entrega.js', 'export const prazo = 3;\n');
-    assert.equal((await p.sdd(['lint', '--corrigir'])).code, 0);
+    assert.equal((await p.sdd(['lint', '--fix'])).code, 0);
     await p.git('add', '-A');
     await p.git('commit', '-qm', 'divide a área');
     await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');
-    const { code, out } = await p.sdd(['fechar']);
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 0, out);
     const lint = await p.sdd(['lint', '--ci']);
     assert.equal(lint.code, 0, lint.out);
@@ -157,7 +157,7 @@ describe('fechamento', { concurrency: 5 }, () => {
     for (let index = 0; index < 400; index++) p.write(`src/gerados/${'nome-comprido-'.repeat(6)}${index}.js`, `export const valor = ${index};\n`);
     await p.git('add', '-A');
     await p.git('commit', '-qm', 'gerados');
-    const { code, out } = await p.sdd(['fechar']);
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 0, out);
     has(out, 'fechada:');
   });
@@ -168,14 +168,14 @@ describe('fechamento', { concurrency: 5 }, () => {
     p.write('.git/hooks/pre-commit', '#!/bin/sh\necho "recusado pelo hook"\nexit 1\n');
     fs.chmodSync(path.join(p.root, '.git/hooks/pre-commit'), 0o755);
     const area = p.read('docs/features/pedidos.md');
-    const { code, out } = await p.sdd(['fechar']);
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 1);
     has(out, 'o commit foi recusado', 'recusado pelo hook');
     assert.equal(p.read('docs/features/pedidos.md'), area);
     assert.deepEqual(p.list('docs/archive'), []);
     assert.equal(p.list('docs/active').length, 1);
     fs.rmSync(path.join(p.root, '.git/hooks/pre-commit'));
-    assert.equal((await p.sdd(['fechar'])).code, 0);
+    assert.equal((await p.sdd(['close'])).code, 0);
   });
 
   caso('não leva junto o que o usuário tinha preparado para outro commit', async (p) => {
@@ -183,29 +183,29 @@ describe('fechamento', { concurrency: 5 }, () => {
     await p.git('add', 'notas.txt');
     await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');
-    assert.equal((await p.sdd(['fechar'])).code, 0);
+    assert.equal((await p.sdd(['close'])).code, 0);
     lacks(await p.git('show', '--name-only', '--format=', 'HEAD'), 'notas.txt');
     has(await p.git('status', '--short'), 'A  notas.txt');
   });
 
   caso('D8: porte M pede o que a próxima pessoa precisa saber desta SPEC', async (p) => {
-    await p.sdd(['abrir', 'um', '--porte', 'M', '--areas', 'pedidos']);
-    await p.sdd(['contrato', '-'], NOVA);
+    await p.sdd(['open', 'um', '--size', 'M', '--areas', 'pedidos']);
+    await p.sdd(['contract', '-'], NOVA);
     p.prove('pedidos/minimo-um-item');
-    const { code, out } = await p.sdd(['fechar']);
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 1);
     has(out, 'suíte completa: ok', 'nada foi registrado para a próxima pessoa');
-    const second = await p.sdd(['fechar', '--sem-memoria']);
+    const second = await p.sdd(['close', '--no-memory']);
     assert.equal(second.code, 0, second.out);
     has(second.out, 'já passou neste mesmo código');
   });
 
   caso('área nova precisa dizer o que é', async (p) => {
-    await p.spec(['Cupons', '--porte', 'P', '--areas', '+cupons'], 'nova cupons/dez-por-cento: desconta 10%\n');
+    await p.spec(['Cupons', '--size', 'P', '--areas', '+cupons'], 'nova cupons/dez-por-cento: desconta 10%\n');
     p.prove('cupons/dez-por-cento');
     p.write('src/cupons.js', 'export const x = 1;\n');
-    has((await p.sdd(['fechar'])).out, 'área nova "cupons": diga o que ela é');
-    assert.equal((await p.sdd(['fechar', '-'], '- cupons resumo: Descontos por código.\n')).code, 0);
+    has((await p.sdd(['close'])).out, 'área nova "cupons": diga o que ela é');
+    assert.equal((await p.sdd(['close', '-'], '- cupons resumo: Descontos por código.\n')).code, 0);
     has(p.read('docs/features/cupons.md'), '**Resumo:** Descontos por código.', '**Arquivos principais:** src/cupons.js', '- **dez-por-cento** — desconta 10%');
     has(p.read('docs/INDEX.md'), 'Descontos por código.');
   });
@@ -217,12 +217,12 @@ describe('fechamento', { concurrency: 5 }, () => {
     p.write('src/calado.js', '// eslint-disable-next-line\nexport const y = 2;\n');
     p.write('test/pular.test.js', "import test from 'node:test';\ntest.skip('depois', () => {});\n");
     p.patch('test/frete.test.js', '  assert.equal(frete(11), 50);\n', '');
-    const { code, out } = await p.sdd(['fechar']);
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 1);
     has(out, 'src/config.js:1: parece chave da AWS', 'src/calado.js:1: aviso do verificador silenciado', 'test/pular.test.js:2: teste desligado', 'test/frete.test.js: ficou com 1 verificação a menos');
     lacks(out, 'AKIAABCDEFGHIJKLMNOP');
     fs.rmSync(path.join(p.root, 'src/config.js'));
-    const second = await p.sdd(['fechar', '--motivo', 'combinado com o time']);
+    const second = await p.sdd(['close', '--reason', 'combinado com o time']);
     assert.equal(second.code, 0, second.out);
     has(p.read(`docs/archive/${p.list('docs/archive')[0]}/main.md`), 'Exceções aceitas (combinado com o time)', 'teste desligado');
   });
@@ -236,28 +236,28 @@ describe('fechamento', { concurrency: 5 }, () => {
     p.patch('docs/features/pedidos.md', 'no máximo 3 itens', 'no máximo 8 itens');
     await p.git('commit', '-qam', 'outra mudança');
     await p.git('switch', '-q', 'spec/limite-novo');
-    const refused = await p.sdd(['fechar']);
+    const refused = await p.sdd(['close']);
     assert.equal(refused.code, 1);
     has(refused.out, 'pedidos/limite-itens também mudou em main', 'no máximo 8 itens');
     await p.git('merge', '-q', '--no-edit', 'main');
-    const second = await p.sdd(['fechar']);
+    const second = await p.sdd(['close']);
     has(second.out, 'pedidos/limite-itens mudou depois que você escreveu o contrato', 'agora:  Um pedido tem no máximo 8 itens');
-    await p.sdd(['contrato', '--motivo', 'vale o 5 mesmo']);
-    const third = await p.sdd(['fechar']);
+    await p.sdd(['contract', '--reason', 'vale o 5 mesmo']);
+    const third = await p.sdd(['close']);
     assert.equal(third.code, 0, third.out);
   });
 
   caso('duas branches acrescentam regras na mesma área e o merge sai limpo', async (p) => {
     for (const [title, key] of [['Regra alfa', 'pedidos/regra-alfa'], ['Regra beta', 'pedidos/regra-beta']]) {
       await p.git('switch', '-q', 'main');
-      await p.spec([title, '--porte', 'P', '--areas', 'pedidos'], `nova ${key}: ${title}\n`);
+      await p.spec([title, '--size', 'P', '--areas', 'pedidos'], `nova ${key}: ${title}\n`);
       p.prove(key);
-      assert.equal((await p.sdd(['fechar', '-'], `- pedidos arquivos: src/${key.slice(8)}.js\n- pedidos armadilha: cuidado com ${title}\n`)).code, 0);
+      assert.equal((await p.sdd(['close', '-'], `- pedidos arquivos: src/${key.slice(8)}.js\n- pedidos armadilha: cuidado com ${title}\n`)).code, 0);
     }
     await p.git('switch', '-q', 'main');
     await p.git('merge', '-q', '--no-edit', 'spec/regra-alfa');
     await p.git('merge', '-q', '--no-edit', 'spec/regra-beta');
-    const { code, out } = await p.sdd(['lint', '--corrigir']);
+    const { code, out } = await p.sdd(['lint', '--fix']);
     assert.equal(code, 0, out);
     has(p.read('docs/features/pedidos.md'), '**regra-alfa**', '**regra-beta**', 'cuidado com Regra alfa', 'cuidado com Regra beta');
   });
@@ -266,14 +266,14 @@ describe('fechamento', { concurrency: 5 }, () => {
     await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');
     await p.git('switch', '-q', '-C', 'main');
-    has((await p.sdd(['fechar'])).out, 'você está em main');
-    assert.equal((await p.sdd(['pausar', 'parei no meio do caminho'])).code, 1);
+    has((await p.sdd(['close'])).out, 'você está em main');
+    assert.equal((await p.sdd(['pause', 'parei no meio do caminho'])).code, 1);
   });
 
   caso('MD com fim de linha do Windows continua assim', async (p) => {
     await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');
-    assert.equal((await p.sdd(['fechar'])).code, 0);
+    assert.equal((await p.sdd(['close'])).code, 0);
     const text = p.read('docs/features/pedidos.md');
     assert.ok(text.includes('minimo-um-item'));
     assert.equal(text.replace(/\r\n/g, '').includes('\n'), false);

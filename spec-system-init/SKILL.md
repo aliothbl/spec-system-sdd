@@ -54,7 +54,7 @@ node "${CLAUDE_SKILL_DIR}/scripts/migrar.mjs" . --ver
 
 `--ver` só mostra o plano. Ele recusa pasta com mudança não commitada e projeto com SPEC aberta na branch: feche cada uma com a versão antiga, ou acrescente `--guardar-abertas`, que as leva para `docs/future` com o contrato e o que já foi anotado. Mostre ao usuário o que sai, o que vira o quê e a lista "confira". Com o ok, rode sem `--ver`, numa branch própria.
 
-O que acontece: cada item de "Estado atual" vira uma regra com chave; decisões, armadilhas e alternativas rejeitadas mantêm nome e origem; constituição e fluxos vão para a área `projeto`; SPECs planejadas viram demandas guardadas, com ordem, dependências, anotações de pesquisa e o id antigo; os links para elas são refeitos. O resto de cada área fica como estava. `archive`, `discard`, guias e evidências continuam no lugar e continuam sendo lidos.
+O que acontece: cada item de "Estado atual" vira uma regra com chave; decisões, armadilhas e alternativas rejeitadas mantêm nome e origem; constituição e fluxos vão para a área `projeto`; programas e roadmap viram a ordem e as dependências de cada demanda, e o que diziam além disso vai para `docs/guides`; o aviso (claim) de SPEC que está em outra branch continua em `docs/claims`; SPECs planejadas viram demandas guardadas, com ordem, dependências, anotações de pesquisa e o id antigo; os links para elas são refeitos. O resto de cada área fica como estava. `archive`, `discard`, guias e evidências continuam no lugar e continuam sendo lidos.
 
 Depois:
 
@@ -85,10 +85,10 @@ Rode a suíte do que foi tocado (fora de `docs/`, só entram comentários), most
 
 `--guardar-abertas` a deixa em `docs/future` com o id que tinha. Para continuar o trabalho, e não só lembrar dele:
 
-1. Numa branch própria, a partir da principal já migrada: `node scripts/specctl.mjs abrir <nome em docs/future> --porte G --areas a,b`. Ela volta com o id antigo (se ele já está em uso, ganha outro, e o antigo fica no cabeçalho), e a demanda guardada sai de `docs/future` nessa branch. Commite.
+1. Numa branch própria, a partir da principal já migrada: `node scripts/specctl.mjs open <nome em docs/future> --size G --areas a,b`. Ela volta com o id antigo (se ele já está em uso, ganha outro, e o antigo fica no cabeçalho), e a demanda guardada sai de `docs/future` nessa branch. Commite.
 2. Traga o código que já existia: `git cherry-pick`, ou o merge da branch antiga seguido de `migrar.mjs . --restos`.
 3. Um subagente escreve o registro, com este pedido: "Leia `${CLAUDE_SKILL_DIR}/templates/reescrita/CONTINUAR.md` e faça o que ele pede para a SPEC <id>; os arquivos antigos estão em <commit>:<pasta>." Contrato com os critérios antigos, provas por revisão, decisões e próximo passo, sem avançar o desenvolvimento.
-4. Na branch, `node scripts/specctl.mjs avisar` monta o aviso que vai para a principal, `docs/claims/<SPEC>.md`: é o registro de que ela está em desenvolvimento, e onde. Publique com o ok do usuário. A demanda em `docs/future` da principal, se precisar ficar, guarda só a ordem, as dependências, o id antigo e um link para o aviso.
+4. Na branch, `node scripts/specctl.mjs announce` monta o aviso que vai para a principal, `docs/claims/<SPEC>.md`: é o registro de que ela está em desenvolvimento, e onde. Publique com o ok do usuário. A demanda em `docs/future` da principal, se precisar ficar, guarda só a ordem, as dependências, o id antigo e um link para o aviso.
 
 ### Branch antiga que chega depois
 
@@ -103,10 +103,14 @@ A migração já está na principal e alguém traz uma branch feita na versão a
 Sem isso a v5 funciona, mas começa sem saber de nada. Combine com o usuário e faça numa branch própria.
 
 1. **Recorte.** Olhe pastas, rotas, tabelas e testes, e proponha as áreas numa mensagem só: nome curto, uma frase e as pastas de cada uma. De 4 a 12 áreas servem à maioria dos projetos. Espere o ok.
-2. **Leitura em paralelo.** Um subagente por área, todos na mesma mensagem, cada um dono de `docs/features/<area>.md`. Passe o formato abaixo e este pedido: "Leia o código e os testes destas pastas e registre o que o sistema faz hoje. Regra é comportamento que alguém poderia quebrar sem perceber, numa frase, com números e limites. De 5 a 20 regras, só o que o código confirma; o que parecer defeito, conte na resposta em vez de registrar como regra. Não escreva o que se vê batendo o olho no código."
-3. **Projeto inteiro.** Escreva você mesmo a área `projeto`, com 3 a 8 regras que valem em qualquer mudança (dinheiro em centavos, sem dependência nova, toda migração reversível). Ela entra em toda leitura.
-4. `node scripts/specctl.mjs lint --corrigir` gera o índice e aponta o que ficou fora do formato.
+2. **Leitura em paralelo.** Um subagente por área, todos na mesma mensagem, cada um dono de `docs/features/<area>.md`. Passe o formato abaixo e este pedido: "Leia o código e os testes destas pastas e registre o que o sistema faz hoje. Regra é comportamento que alguém poderia quebrar sem perceber, numa frase, com números e limites. De 5 a 20 regras, só o que o código confirma; o que parecer defeito, conte na resposta em vez de registrar como regra. Não escreva o que se vê batendo o olho no código. Na resposta, conte também por onde esta parte fala com o resto do projeto: chamada, fila, evento, tabela dividida ou serviço de fora, com arquivo e linha."
+3. **Projeto inteiro.** Escreva você mesmo a área `projeto`. Ela entra em toda leitura, então cada linha precisa valer o espaço:
+   - em `Regras vigentes`, 3 a 8 regras que valem em qualquer mudança (dinheiro em centavos, sem dependência nova, toda migração reversível);
+   - em `Decisões arquiteturais ativas`, até 8 fluxos que cruzam áreas, os que mais quebram quando alguém mexe numa ponta só. Uma linha cada, com chave `fluxo-<nome>` e todas as áreas por onde passa: `- **fluxo-compra** — carrinho → pedidos → estoque → pagamento. O pagamento confirma por webhook; até lá o pedido fica pendente e o estoque, reservado.` Monte com o que os subagentes contaram e confirme cada passagem no código; README e comentário envelhecem. Passagem com defeito vai para o usuário, no item 5. Nada cruza áreas? Não invente.
+4. `node scripts/specctl.mjs lint --fix` gera o índice e aponta o que ficou fora do formato.
 5. Mostre ao usuário o que os subagentes acharam estranho. Costuma ser a parte mais valiosa.
+
+Projeto que já tem áreas e nenhum `fluxo-` em `projeto` (instalação antiga da v5, ou migração sem `ARCHITECTURE.md`): ofereça registrar só os fluxos.
 
 ```
 # Feature: pedidos
@@ -150,4 +154,4 @@ Ficam em `docs/.spec-system.json`. Diga ao usuário quais você mudou e por quê
 
 Conte ao usuário, em poucas linhas: o que foi instalado, os comandos de teste com o tempo de cada um, quantas áreas e regras existem, o que ele precisa decidir. Ofereça o commit (mensagem com a linha `Spec: livre, instalação do SDD v5`). Se o projeto usa GitHub, sugira exigir o check `docs-gate` na branch principal: é ele que barra SPEC aberta, código sem SPEC, regra que não chegou à área, índice velho e dependência que não existe.
 
-Para começar: `/spec <demanda>` faz o ciclo inteiro. Para ir etapa por etapa, com você no controle entre elas: `/spec-abrir`, `/spec-levantar`, `/spec-desenvolver`, `/spec-testar`, `/spec-fechar`. Os hooks passam a valer na próxima sessão.
+Para começar: `/spec <demanda>` faz o ciclo inteiro. Para ir etapa por etapa, com você no controle entre elas: `/spec-open`, `/spec-plan`, `/spec-build`, `/spec-test`, `/spec-close`. Os hooks passam a valer na próxima sessão. Projeto que tinha a v5 com os comandos em português: `abrir`, `fechar`, `--porte` e os outros continuam funcionando no `specctl`, e os `/spec-abrir`, `/spec-fechar` que já estavam lá viraram atalhos para os novos; quem não os quiser mais pode apagar essas pastas.

@@ -17,7 +17,7 @@ describe('sessão e hooks', { concurrency: 5 }, () => {
   caso('o mapa conta onde a SPEC parou', async (p) => {
     await p.sdd(['ouvir'], JSON.stringify({ prompt: 'quero mínimo de um item' }));
     await p.spec(undefined, NOVA);
-    const saved = await p.sdd(['pausar', 'falta', 'só', 'o', 'teste do limite']);
+    const saved = await p.sdd(['pause', 'falta', 'só', 'o', 'teste do limite']);
     assert.equal(saved.code, 0, saved.out);
     assert.equal(await p.git('status', '--short'), '');
     has(await p.git('log', '-1', '--format=%B'), 'wip: Limite novo', 'falta só o teste do limite', 'Spec: SPEC-');
@@ -34,18 +34,18 @@ describe('sessão e hooks', { concurrency: 5 }, () => {
     await p.git('add', '-A');
     await p.git('commit', '-qm', 'demandas');
     await p.git('push', '-q', 'origin', 'main');
-    const opened = await p.sdd(['abrir', 'limite-novo', '--porte', 'P', '--areas', 'pedidos']);
-    has(opened.out, 'specctl.mjs avisar');
-    await p.sdd(['contrato', '-'], NOVA);
+    const opened = await p.sdd(['open', 'limite-novo', '--size', 'P', '--areas', 'pedidos']);
+    has(opened.out, 'specctl.mjs announce');
+    await p.sdd(['contract', '-'], NOVA);
     const id = p.list('docs/active')[0];
     const claim = `docs/claims/${id}.md`;
     const before = [await p.git('status', '--short'), await p.git('rev-parse', 'HEAD'), await p.git('rev-parse', 'main')];
-    const { code, out } = await p.sdd(['avisar']);
+    const { code, out } = await p.sdd(['announce']);
     assert.equal(code, 0, out);
     assert.deepEqual([await p.git('status', '--short'), await p.git('rev-parse', 'HEAD'), await p.git('rev-parse', 'main')], before, 'nem a pasta nem as branches mudam');
     await p.git(.../git (push .+)/.exec(out)[1].split(' '));
     assert.equal(await p.git('diff', '--name-only', 'main', 'origin/main'), claim, 'o commit só leva o aviso');
-    has((await p.sdd(['avisar'])).out, 'já avisada na main');
+    has((await p.sdd(['announce'])).out, 'já avisada na main');
 
     const clone = path.join(p.root, '.git/outro');
     await p.git('clone', '-q', '-b', 'main', path.join(p.root, '.git/remoto.git'), clone);
@@ -57,10 +57,10 @@ describe('sessão e hooks', { concurrency: 5 }, () => {
       lacks(seen, /guardadas em docs\/future:[^]*limite-novo: /, 'futuro: limite-novo');
     }
     has((await there('status')).out, 'depois (espera limite-novo)');
-    has((await there('abrir', 'Frete grátis', '--porte', 'P', '--areas', 'pedidos')).out, 'em voo na branch spec/limite-novo: Limite novo (pedidos)');
+    has((await there('open', 'Frete grátis', '--size', 'P', '--areas', 'pedidos')).out, 'em voo na branch spec/limite-novo: Limite novo (pedidos)');
     await run('git', ['switch', '-q', 'main'], { cwd: clone });
     fs.rmSync(path.join(clone, 'docs/active'), { recursive: true });
-    const again = await there('abrir', 'limite-novo', '--porte', 'P', '--areas', 'pedidos');
+    const again = await there('open', 'limite-novo', '--size', 'P', '--areas', 'pedidos');
     assert.equal(again.code, 1);
     has(again.out, `${id} já está em desenvolvimento, por dev, na branch spec/limite-novo`);
 
@@ -70,7 +70,7 @@ describe('sessão e hooks', { concurrency: 5 }, () => {
     await p.git('merge', '-q', '-m', 'traz a principal', 'origin/main');
     assert.ok(p.has(claim));
     lacks((await p.sdd(['status'])).out, 'em outras branches');
-    const closed = await p.sdd(['fechar', '--sem-memoria']);
+    const closed = await p.sdd(['close', '--no-memory']);
     assert.equal(closed.code, 0, closed.out);
     assert.equal(p.has(claim), false);
     assert.equal(await p.git('status', '--short'), '', 'o aviso sai no mesmo commit');
@@ -82,7 +82,7 @@ describe('sessão e hooks', { concurrency: 5 }, () => {
     p.write(`docs/claims/${id}.md`, `**SPEC:** ${id}\n**Título:** Antiga\n**Owner:** @x\n**Branch:** feature/antiga\n**Features:** pedidos\n`);
     lacks((await p.sdd(['status'])).out, 'feature/antiga');
     has((await p.sdd(['lint'])).out, `docs/claims/${id}.md: a SPEC já encerrou`);
-    assert.equal((await p.sdd(['lint', '--corrigir'])).code, 0);
+    assert.equal((await p.sdd(['lint', '--fix'])).code, 0);
     assert.equal(p.has(`docs/claims/${id}.md`), false);
   });
 

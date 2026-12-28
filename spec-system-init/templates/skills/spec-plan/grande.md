@@ -7,7 +7,7 @@ Um documento só, o `main.md` da SPEC. O que antes eram PRD, techspec e lista de
 Uma SPEC G é o que uma pessoa consegue revisar de uma vez: até umas 25 linhas de contrato e 10 tarefas. Passou disso, corte em fatias verticais, cada uma entregando algo que já se usa. Abra a primeira e guarde as outras na ordem:
 
 ```
-node scripts/specctl.mjs guardar <slug> --depende <slug-anterior> - <<'FIM'
+node scripts/specctl.mjs save <slug> --depends <slug-anterior> - <<'FIM'
 o que esta fatia entrega, para quem, e o que o pedido diz sobre ela
 FIM
 ```
@@ -22,10 +22,10 @@ Regra que vem de fora (lei, norma, meio de pagamento, API de terceiros): confirm
 
 Medido num projeto de 1,4 milhão de linhas, sem esta etapa: o contexto encheu a cada 10 minutos, e 60% do código lido já tinha sido lido antes. O mapa evita isso. Ele fica na pasta da SPEC, para você, para quem fizer as tarefas e para a próxima demanda.
 
-1. Ache os módulos sem ler arquivo inteiro: os trechos que o `abrir` apontou, `grep -rln` dos nomes do pedido, `wc -l` dos candidatos.
-2. Um subagente por módulo, com uns 3 a 8 mil linhas cada, todos na mesma mensagem; 3 costumam bastar. O pedido de cada um é uma linha, sem perguntas suas a mais: "Na pasta <projeto>, rode `node scripts/specctl.mjs mapa <módulo> --ler <arquivos>` e siga o que ele disser." Medido: com oito perguntas acrescentadas, cada leitor leu sete vezes o que recebeu, e os cinco juntos custaram mais que o resto do levantamento.
+1. Ache os módulos sem ler arquivo inteiro: os trechos que o `open` apontou, `grep -rln` dos nomes do pedido, `wc -l` dos candidatos.
+2. Um subagente por módulo, com uns 3 a 8 mil linhas cada, todos na mesma mensagem; 3 costumam bastar. O pedido de cada um é uma linha, sem perguntas suas a mais: "Na pasta <projeto>, rode `node scripts/specctl.mjs map <módulo> --read <arquivos>` e siga o que ele disser." Medido: com oito perguntas acrescentadas, cada leitor leu sete vezes o que recebeu, e os cinco juntos custaram mais que o resto do levantamento.
 3. Enquanto eles leem, não leia os mesmos arquivos: adiante o contrato com o que o pedido já diz.
-4. `node scripts/specctl.mjs mapa` mostra todos. Faltou uma resposta? Pergunte a quem leu, ou abra só o trecho.
+4. `node scripts/specctl.mjs map` mostra todos. Faltou uma resposta? Pergunte a quem leu, ou abra só o trecho.
 
 Projeto pequeno, em que o código da demanda cabe com folga no seu contexto: pule esta etapa e leia você mesmo.
 

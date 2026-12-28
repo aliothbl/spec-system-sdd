@@ -8,33 +8,33 @@ describe('teste', { concurrency: 5 }, () => {
   caso('roda só o que a mudança afeta', async (p) => {
     await p.spec();
     p.patch('src/pedidos.js', 'LIMITE = 3', 'LIMITE = 4');
-    const { code, out } = await p.sdd(['testar']);
+    const { code, out } = await p.sdd(['test']);
     assert.equal(code, 0, out);
     has(out, 'testes do que mudou (1 arquivo): ok, 1 teste');
   });
 
   caso('regra citada em teste entra, mesmo sem o arquivo mudar', async (p) => {
-    await p.spec(['Frete', '--porte', 'P', '--areas', 'frete'], 'vale frete/pesado-custa-mais: continua\n');
-    has((await p.sdd(['testar'])).out, 'testes do que mudou (1 arquivo): ok, 1 teste', 'contrato: 1 de 1 com prova');
+    await p.spec(['Frete', '--size', 'P', '--areas', 'frete'], 'vale frete/pesado-custa-mais: continua\n');
+    has((await p.sdd(['test'])).out, 'testes do que mudou (1 arquivo): ok, 1 teste', 'contrato: 1 de 1 com prova');
   });
 
   caso('D7: a suíte completa não repete o que já passou no mesmo código', async (p) => {
     await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');
-    has((await p.sdd(['testar', '--tudo'])).out, 'suíte completa: ok, 3 testes');
-    has((await p.sdd(['testar', '--tudo'])).out, 'já passou neste mesmo código');
-    const { code, out } = await p.sdd(['fechar']);
+    has((await p.sdd(['test', '--all'])).out, 'suíte completa: ok, 3 testes');
+    has((await p.sdd(['test', '--all'])).out, 'já passou neste mesmo código');
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 0, out);
     has(out, 'já passou neste mesmo código');
     p.patch('src/frete.js', '50', '51');
-    has((await p.sdd(['testar', '--tudo'])).out, 'suíte completa: FALHOU');
+    has((await p.sdd(['test', '--all'])).out, 'suíte completa: FALHOU');
   });
 
   caso('D4: o mesmo comando roda uma vez, por mais linhas que o citem', async (p) => {
     p.write('conta.mjs', "import fs from 'node:fs';\nfs.appendFileSync('.git/contagem', 'x');\n");
     const lines = [1, 2, 3, 4, 5, 6].map((n) => `entrega e${n}: parte ${n} | comando: \`node conta.mjs\``).join('\n');
     await p.spec(undefined, lines);
-    const { out } = await p.sdd(['testar', '--tudo']);
+    const { out } = await p.sdd(['test', '--all']);
     has(out, 'contrato: 6 de 6 com prova');
     assert.equal(p.read('.git/contagem').length, 1);
   });
@@ -45,7 +45,7 @@ describe('teste', { concurrency: 5 }, () => {
     await p.spec();
     const names = Array.from({ length: 120 }, (_, n) => `test/${'nome-comprido-'.repeat(6)}${n}.test.js`);
     for (const name of names) p.write(name, "import test from 'node:test';\ntest('ok', () => {});\n");
-    const { code, out } = await p.sdd(['testar']);
+    const { code, out } = await p.sdd(['test']);
     lacks(out, 'FALHOU', 'ENAMETOOLONG');
     assert.equal(p.read('.git/contagem'), process.platform === 'win32' ? 'R' : 'p', `${code} ${out}`);
   });
@@ -54,7 +54,7 @@ describe('teste', { concurrency: 5 }, () => {
     await p.spec();
     const many = Array.from({ length: 80 }, (_, n) => `test('ok número ${n}', () => {});`).join('\n');
     p.write('test/muitos.test.js', `import assert from 'node:assert/strict';\nimport test from 'node:test';\n${many}\ntest('o que quebra', () => {\n  assert.equal('valor-obtido', 'valor-esperado');\n});\n`);
-    const { code, out } = await p.sdd(['testar']);
+    const { code, out } = await p.sdd(['test']);
     assert.equal(code, 1);
     has(out, 'FALHOU', 'o que quebra', 'valor-obtido', 'valor-esperado', 'muitos.test.js:', 'log inteiro:');
     lacks(out, 'ok número 7');
@@ -66,19 +66,19 @@ describe('teste', { concurrency: 5 }, () => {
     p.setManifest({ comandos: { suite: 'node eco.mjs tudo', arquivo: 'node eco.mjs {pastas} "-Dtest={nomes}" {arquivos}' } });
     p.write('test/com espaço/FreteTest.test.js', "import test from 'node:test';\ntest('a', () => {});\n");
     await p.spec();
-    const { code, out } = await p.sdd(['testar', 'test/pedidos.test.js', 'test/com espaço/FreteTest.test.js']);
+    const { code, out } = await p.sdd(['test', 'test/pedidos.test.js', 'test/com espaço/FreteTest.test.js']);
     assert.equal(code, 0, out);
     has(p.read('.git/sdd/logs/testes.log'), 'recebi ./test | ./test/com espaço | -Dtest=pedidos.test,FreteTest.test | test/pedidos.test.js | test/com espaço/FreteTest.test.js');
   });
 
   caso('Rust: o teste no fim do próprio arquivo prova a regra; citação no código, não', async (p) => {
     const code = '// frete/gratis-300\npub fn frete(peso: u32, total: u32) -> u32 {\n    if total >= 300 { 0 } else { peso }\n}\n';
-    await p.spec(['Frete', '--porte', 'P', '--areas', 'frete'], 'nova frete/gratis-300: acima de 300 não paga\n');
+    await p.spec(['Frete', '--size', 'P', '--areas', 'frete'], 'nova frete/gratis-300: acima de 300 não paga\n');
     p.write('src/frete.rs', code);
-    has((await p.sdd(['testar'])).out, 'contrato: 0 de 1 com prova');
+    has((await p.sdd(['test'])).out, 'contrato: 0 de 1 com prova');
     p.write('src/frete.rs', `${code}\n#[cfg(test)]\nmod tests {\n    // frete/gratis-300\n    #[test]\n    #[ignore]\n    fn gratis() {\n        assert_eq!(super::frete(9, 300), 0);\n    }\n}\n`);
-    has((await p.sdd(['testar'])).out, 'contrato: 1 de 1 com prova');
-    has((await p.sdd(['fechar'])).out, 'src/frete.rs:10: teste desligado');
+    has((await p.sdd(['test'])).out, 'contrato: 1 de 1 com prova');
+    has((await p.sdd(['close'])).out, 'src/frete.rs:10: teste desligado');
   });
 
   caso('Rust: roda só os alvos do cargo que a mudança toca, um comando por pacote', async (p) => {
@@ -104,7 +104,7 @@ describe('teste', { concurrency: 5 }, () => {
     p.patch('crates/nucleo/src/prazo.rs', 'peso\n', 'peso * 2\n');
     p.patch('crates/cli/src/main.rs', 'fn main() {}', 'fn main() { }');
     p.patch('crates/sem-teste/src/lib.rs', '{}', '{ }');
-    const { code, out } = await p.sdd(['testar']);
+    const { code, out } = await p.sdd(['test']);
     assert.equal(code, 0, out);
     has(out, 'testes do que mudou (4 arquivos): ok, 2 testes');
     const log = p.read('.git/sdd/logs/testes do que mudou (4 arquivos).log');
@@ -112,8 +112,8 @@ describe('teste', { concurrency: 5 }, () => {
     lacks(log, 'sem-teste', 'pedidos', 'homonimo');
 
     p.setManifest({ provas_lentas: ['crates/nucleo/src/**'] });
-    has((await p.sdd(['testar'])).out, 'testes do que mudou (3 arquivos): ok, 2 testes');
-    assert.equal((await p.sdd(['testar', 'crates/nucleo/tests/pedidos.rs'])).code, 0);
+    has((await p.sdd(['test'])).out, 'testes do que mudou (3 arquivos): ok, 2 testes');
+    assert.equal((await p.sdd(['test', 'crates/nucleo/tests/pedidos.rs'])).code, 0);
     has(p.read('.git/sdd/logs/testes.log'), 'recebi -p loja-nucleo --test pedidos\n');
   });
 
@@ -127,18 +127,18 @@ describe('teste', { concurrency: 5 }, () => {
     await p.git('commit', '-qm', 'rust');
     await p.spec();
     p.write('test/tela.test.js', "import test from 'node:test';\ntest('tela', () => {});\n");
-    const only = await p.sdd(['testar']);
+    const only = await p.sdd(['test']);
     assert.equal(only.code, 0, only.out);
     has(only.out, 'suíte completa: ok, 1 teste');
-    has((await p.sdd(['testar', 'test/tela.test.js'])).out, 'não sabe rodar test/tela.test.js');
+    has((await p.sdd(['test', 'test/tela.test.js'])).out, 'não sabe rodar test/tela.test.js');
     p.patch('crates/nucleo/tests/um.rs', 'fn um()', 'fn um_so()');
-    has((await p.sdd(['testar'])).out, 'testes do que mudou (1 arquivo): ok, 1 teste', 'não rodei, porque comandos.arquivo só roda Rust: test/tela.test.js');
+    has((await p.sdd(['test'])).out, 'testes do que mudou (1 arquivo): ok, 1 teste', 'não rodei, porque comandos.arquivo só roda Rust: test/tela.test.js');
   });
 
   caso('comando que não existe na máquina aponta para o manifesto', async (p) => {
     p.setManifest({ comandos: { suite: 'ferramenta-que-nao-existe --rodar', arquivo: '' } });
     await p.spec();
-    const { code, out } = await p.sdd(['testar', '--tudo']);
+    const { code, out } = await p.sdd(['test', '--all']);
     assert.equal(code, 1);
     has(out, 'o comando não existe nesta máquina', 'docs/.spec-system.json', 'ferramenta-que-nao-existe --rodar');
   });
@@ -146,13 +146,13 @@ describe('teste', { concurrency: 5 }, () => {
   caso('a chave vale em qualquer ponto da frase, até antes do ponto final; caminho de arquivo não', async (p) => {
     await p.spec(undefined, `${NOVA}nova pedidos/recusa: nada muda na recusa\n`);
     p.write('test/frase.test.js', "import test from 'node:test';\n/** Garante pedidos/minimo-um-item. */\ntest('a', () => {});\nconst arquivo = 'pedidos/recusa.js';\n");
-    has((await p.sdd(['testar'])).out, 'contrato: 1 de 2 com prova', 'pedidos/recusa: nenhum teste cita');
+    has((await p.sdd(['test'])).out, 'contrato: 1 de 2 com prova', 'pedidos/recusa: nenhum teste cita');
   });
 
   caso('zero testes é falha', async (p) => {
     p.setManifest({ comandos: { suite: 'node -e "console.log(`No tests found`)"', arquivo: '' } });
     await p.spec();
-    const { code, out } = await p.sdd(['testar', '--tudo']);
+    const { code, out } = await p.sdd(['test', '--all']);
     assert.equal(code, 1);
     has(out, 'FALHOU, nenhum teste rodou');
   });
@@ -161,7 +161,7 @@ describe('teste', { concurrency: 5 }, () => {
     p.setManifest({ tempo_limite_min: 0.03, comandos: { suite: 'node -e "setInterval(() => {}, 1000)"' } });
     await p.spec();
     const started = Date.now();
-    const { code, out } = await p.sdd(['testar', '--tudo']);
+    const { code, out } = await p.sdd(['test', '--all']);
     assert.equal(code, 1);
     has(out, 'passou do limite');
     assert.ok(Date.now() - started < 15_000);
@@ -170,13 +170,13 @@ describe('teste', { concurrency: 5 }, () => {
   caso('caixa marcada à mão não vale: a prova é o teste', async (p) => {
     const id = await p.spec(undefined, NOVA);
     p.patch(`docs/active/${id}/main.md`, '- [ ] nova', '- [x] nova');
-    has((await p.sdd(['testar'])).out, 'contrato: 0 de 1 com prova', 'nenhum teste cita pedidos/minimo-um-item');
+    has((await p.sdd(['test'])).out, 'contrato: 0 de 1 com prova', 'nenhum teste cita pedidos/minimo-um-item');
     has(p.read(`docs/active/${id}/main.md`), '- [ ] nova pedidos/minimo-um-item');
   });
 
   caso('funciona sem SPEC, para mudança livre', async (p) => {
     p.patch('src/pedidos.js', 'LIMITE = 3', 'LIMITE  =  3');
-    const { code, out } = await p.sdd(['testar']);
+    const { code, out } = await p.sdd(['test']);
     assert.equal(code, 0, out);
     has(out, 'testes do que mudou (1 arquivo): ok');
   });
@@ -184,10 +184,10 @@ describe('teste', { concurrency: 5 }, () => {
   caso('arquivos com espaço e acento no nome', async (p) => {
     await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item', 'test/pedido vazio não.test.js');
-    const { code, out } = await p.sdd(['testar']);
+    const { code, out } = await p.sdd(['test']);
     assert.equal(code, 0, out);
     has(out, 'contrato: 1 de 1 com prova');
-    assert.equal((await p.sdd(['fechar'])).code, 0);
+    assert.equal((await p.sdd(['close'])).code, 0);
     assert.equal(await p.git('status', '--short'), '');
   });
 });

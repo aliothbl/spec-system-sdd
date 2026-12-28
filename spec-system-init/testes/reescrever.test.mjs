@@ -225,7 +225,7 @@ describe('do texto antigo à forma nova', { concurrency: 4 }, () => {
       has(read(closing), '[frete](../../features/frete.md) e [região](../../future/frete-regiao.md).');
       has(read('docs/features/frete.md'), '**Resumo:** O que vale em frete.\n**Material de referência:** [docs/guides/areas/frete.md](../guides/areas/frete.md)\n\n## Regras vigentes');
       lacks(read('docs/features/pedidos.md'), 'Material de referência');
-      has(await tool('contexto', 'frete'), 'material de referência: docs/guides/areas/frete.md');
+      has(await tool('context', 'frete'), 'material de referência: docs/guides/areas/frete.md');
       has(await tool('lint', '--ci'), 'sem erros');
       await project.commit('nativa');
 
@@ -236,7 +236,7 @@ describe('do texto antigo à forma nova', { concurrency: 4 }, () => {
       assert.equal(await git('status', '--porcelain'), '', 'conserta sem repetir trecho');
 
       // A demanda que virou SPEC continua achada.
-      await tool('abrir', 'frete-regiao', '--porte', 'P', '--areas', 'frete');
+      await tool('open', 'frete-regiao', '--size', 'P', '--areas', 'frete');
       await rewrite('montar');
       has(read(guide), '[região](../../active/SPEC-20260301-0900-frete-por-regiao/main.md#objetivo)');
       assert.equal(read(guide).split('Veja [região]').length, 2, 'o trecho aparece uma vez só');

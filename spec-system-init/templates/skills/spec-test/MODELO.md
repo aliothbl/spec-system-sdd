@@ -1,5 +1,5 @@
 ---
-name: spec-testar
+name: spec-test
 description: Testa e revisa a SPEC ativa até cada linha do contrato ter prova.
 argument-hint: "[arquivos de teste]"
 disable-model-invocation: true
@@ -10,7 +10,7 @@ allowed-tools:
 
 Teste da SPEC ativa. $ARGUMENTS
 
-`node scripts/specctl.mjs testar` escolhe o que rodar: provas do contrato, testes das áreas tocadas, testes alterados, tipos e lint ao mesmo tempo. Ele diz o que falta provar.
+`node scripts/specctl.mjs test` escolhe o que rodar: provas do contrato, testes das áreas tocadas, testes alterados, tipos e lint ao mesmo tempo. Ele diz o que falta provar.
 
 - **Falhou:** leia a falha até o fim, ache a causa, corrija tudo o que ela explica e só então rode de novo. Mesma falha duas vezes seguidas: pare de tentar variações e reduza a um caso mínimo.
 - **Instável:** a ferramenta roda sozinho o que falhou, e diz quando o teste é instável e já existia antes da SPEC. Siga adiante: ele fica registrado no fechamento, e consertá-lo é outra demanda.
@@ -19,4 +19,4 @@ Teste da SPEC ativa. $ARGUMENTS
 - **Mudança de tela:** siga [tela.md](tela.md).
 - **Revisão independente:** quando a ferramenta pedir, e o revisor ainda não estiver rodando, dispare o subagente `spec-revisor`. Achado que veio com o caso rodado se corrige direto; o que veio só de leitura, confirme no código antes. O que não procede se responde com o motivo.
 
-Não rode a suíte completa aqui: ela é do fechamento. Próxima etapa: `/spec-fechar`.
+Não rode a suíte completa aqui: ela é do fechamento. Próxima etapa: `/spec-close`.

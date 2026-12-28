@@ -7,20 +7,20 @@ import { NOVA, caso, has, lacks, run } from './apoio.mjs';
 
 describe('consulta e encerramento', { concurrency: 5 }, () => {
   caso('a ajuda de cada comando traz o formato e o que ele confere, em poucas linhas', async (p) => {
-    const { out } = await p.sdd(['ajuda']);
-    has(out, 'ajuda <comando>', 'não precisa abrir o código');
-    const names = ['abrir', 'contrato', 'tarefa', 'testar', 'provar', 'revisao', 'fechar', 'adiar', 'guardar', 'descartar', 'pausar', 'status', 'contexto', 'buscar', 'lint'];
-    const texts = await Promise.all(names.map(async (name) => (await p.sdd(['ajuda', name])).out));
+    const { out } = await p.sdd(['help']);
+    has(out, 'help <comando>', 'não precisa abrir o código');
+    const names = ['open', 'contract', 'task', 'test', 'prove', 'review', 'close', 'postpone', 'save', 'discard', 'pause', 'status', 'context', 'search', 'lint'];
+    const texts = await Promise.all(names.map(async (name) => (await p.sdd(['help', name])).out));
     texts.forEach((text, index) => {
       has(text, `specctl.mjs ${names[index]}`);
       assert.ok(text.length < 2600, `ajuda ${names[index]} tem ${text.length} caracteres`);
     });
     has(texts[1], '## Tarefas', '"nova" não pode existir na área');
     has(texts[6], 'antes de gravar', 'achado 1:', 'não roda de novo');
-    assert.equal((await p.sdd(['ajuda', 'close'])).out, texts[6]);
+    assert.equal((await p.sdd(['help', 'close'])).out, texts[6]);
     // A ajuda é a mesma fora de um projeto, onde os outros comandos não têm o que fazer.
     const outside = (args) => run(process.execPath, [path.join(p.root, 'scripts/specctl.mjs'), ...args], { cwd: os.tmpdir() });
-    assert.deepEqual(await outside(['ajuda', 'fechar']), { code: 0, out: texts[6] });
+    assert.deepEqual(await outside(['help', 'fechar']), { code: 0, out: texts[6] });
     assert.deepEqual(await outside([]), { code: 0, out });
     has((await outside(['status'])).out, 'rode na pasta do projeto');
   });
@@ -28,18 +28,18 @@ describe('consulta e encerramento', { concurrency: 5 }, () => {
   caso('buscar acha regra, decisão e SPEC arquivada', async (p) => {
     const id = await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');
-    await p.sdd(['fechar']);
-    const { out } = await p.sdd(['buscar', 'pedido vazio']);
+    await p.sdd(['close']);
+    const { out } = await p.sdd(['search', 'pedido vazio']);
     has(out, 'regra pedidos/minimo-um-item: pedido vazio é recusado', `docs/archive/${id}/main.md:`);
-    has((await p.sdd(['buscar', 'memória'])).out, 'decisão em pedidos');
-    has((await p.sdd(['buscar', 'zebra'])).out, 'nada encontrado');
+    has((await p.sdd(['search', 'memória'])).out, 'decisão em pedidos');
+    has((await p.sdd(['search', 'zebra'])).out, 'nada encontrado');
   });
 
   caso('descartar guarda o motivo e o aprendizado, sem tocar no código', async (p) => {
     const id = await p.spec(undefined, `${NOVA}## Memória\n- pedidos rejeitado: validar no banco, porque não há banco\n`);
     p.write('src/meio.js', 'export const x = 1;\n');
-    assert.equal((await p.sdd(['descartar'])).code, 1);
-    const { code, out } = await p.sdd(['descartar', '--motivo', 'mudou a prioridade']);
+    assert.equal((await p.sdd(['discard'])).code, 1);
+    const { code, out } = await p.sdd(['discard', '--reason', 'mudou a prioridade']);
     assert.equal(code, 0, out);
     has(p.read(`docs/discard/${id}/main.md`), 'mudou a prioridade');
     has(p.read('docs/features/pedidos.md'), 'validar no banco, porque não há banco');
@@ -49,7 +49,7 @@ describe('consulta e encerramento', { concurrency: 5 }, () => {
 
   caso('contexto mostra uma área, e a do projeto inteiro vem junto', async (p) => {
     p.write('docs/features/projeto.md', '# Feature: projeto\n\n**Resumo:** O que vale em tudo.\n\n## Regras vigentes\n\n- **sem-dependencias** — Nenhuma dependência externa.\n');
-    const { out } = await p.sdd(['contexto', 'frete']);
+    const { out } = await p.sdd(['context', 'frete']);
     has(out, 'projeto/sem-dependencias', 'frete/pesado-custa-mais');
     lacks(out, 'pedidos/limite-itens');
   });
@@ -57,7 +57,7 @@ describe('consulta e encerramento', { concurrency: 5 }, () => {
   caso('área enorme é encurtada, dizendo o que ficou de fora', async (p) => {
     const rules = Array.from({ length: 200 }, (_, n) => `- **regra-${n}** — ${'texto da regra bem comprido '.repeat(6)}${n}.`).join('\n');
     p.write('docs/features/enorme.md', `# Feature: enorme\n\n**Resumo:** Grande.\n\n## Regras vigentes\n\n${rules}\n\n## Gotchas\n\n- **cuidado** — perigo real\n`);
-    const { out } = await p.sdd(['contexto', 'enorme']);
+    const { out } = await p.sdd(['context', 'enorme']);
     has(out, 'enorme/regra-0:', 'enorme/regra-199:', 'texto completo em docs/features/enorme.md');
   });
 
@@ -67,8 +67,8 @@ describe('consulta e encerramento', { concurrency: 5 }, () => {
     p.write('docs/features/enorme.md', `# Feature: enorme\n\n**Resumo:** Grande.\n\n## Regras vigentes\n\n${rules.join('\n')}\n\n## Gotchas\n\n- **fuso** — o relatório fecha no fuso do servidor\n- **clique-em-dobro** — dois cliques gravam dois usos do cupom\n`);
     await p.git('add', '-A');
     await p.git('commit', '-qm', 'enorme');
-    const open = await p.sdd(['abrir', 'Cupom por cliente', '--porte', 'M', '--areas', 'enorme', '-'], 'O cliente não pode usar o mesmo cupom duas vezes.\n');
-    for (const { out } of [open, await p.sdd(['contexto', 'enorme'])]) {
+    const open = await p.sdd(['open', 'Cupom por cliente', '--size', 'M', '--areas', 'enorme', '-'], 'O cliente não pode usar o mesmo cupom duas vezes.\n');
+    for (const { out } of [open, await p.sdd(['context', 'enorme'])]) {
       has(out, 'enorme/cupom-uma-vez: Cada cliente usa o mesmo cupom uma vez só, mesmo que cancele a compra depois.', 'dois cliques gravam dois usos do cupom', 'só pelo nome', 'planilha-89', 'texto completo em docs/features/enorme.md');
       assert.ok(out.length < 21_000, `saída longa demais: ${out.length}`);
     }
@@ -77,10 +77,10 @@ describe('consulta e encerramento', { concurrency: 5 }, () => {
   caso('comando ou opção errada ajuda em vez de fingir que funcionou', async (p) => {
     const typo = await p.sdd(['fexar']);
     assert.equal(typo.code, 1);
-    has(typo.out, 'comando desconhecido: fexar', 'fechar');
-    const flag = await p.sdd(['testar', '--todos']);
+    has(typo.out, 'comando desconhecido: fexar. Parecidos: close');
+    const flag = await p.sdd(['test', '--todos']);
     assert.equal(flag.code, 1);
-    has(flag.out, 'opção desconhecida em testar: --todos', '--tudo');
+    has(flag.out, 'opção desconhecida em test: --todos', '--all');
   });
 
   caso('funciona de dentro de uma subpasta do projeto', async (p) => {
@@ -93,8 +93,8 @@ describe('consulta e encerramento', { concurrency: 5 }, () => {
     assert.ok(fs.existsSync(path.join(p.base, '.git')));
     const id = await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');
-    has((await p.sdd(['testar'])).out, 'contrato: 1 de 1 com prova');
-    const { code, out } = await p.sdd(['fechar']);
+    has((await p.sdd(['test'])).out, 'contrato: 1 de 1 com prova');
+    const { code, out } = await p.sdd(['close']);
     assert.equal(code, 0, out);
     has(await p.git('show', '--name-only', '--format=', 'HEAD'), `apps/loja/docs/archive/${id}/main.md`, 'apps/loja/test/pedidos-minimo-um-item.test.js');
     assert.equal(await p.git('status', '--short'), '');
@@ -110,7 +110,7 @@ describe('conferência no CI', { concurrency: 5 }, () => {
     await p.git('add', '-A');
     await p.git('commit', '-qm', 'wip');
     has((await ci(p)).out, 'erro: SPEC ainda aberta');
-    assert.equal((await p.sdd(['fechar'])).code, 0);
+    assert.equal((await p.sdd(['close'])).code, 0);
     const { code, out } = await ci(p);
     assert.equal(code, 0, out);
   });
@@ -171,7 +171,7 @@ describe('conferência no CI', { concurrency: 5 }, () => {
     const strict = await p.sdd(['lint', '--ci']);
     assert.equal(strict.code, 1, strict.out);
     has(strict.out, 'erro: docs/INDEX.md está desatualizado');
-    assert.equal((await p.sdd(['lint', '--corrigir'])).code, 0);
+    assert.equal((await p.sdd(['lint', '--fix'])).code, 0);
     assert.equal((await p.sdd(['lint', '--ci'])).code, 0);
   });
 

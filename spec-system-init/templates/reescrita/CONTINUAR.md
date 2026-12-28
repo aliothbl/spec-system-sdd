@@ -10,10 +10,10 @@ A SPEC tem código, testes, decisões e provas feitos na versão antiga do SDD. 
 
 ## `main.md`
 
-Mantenha o cabeçalho que o `specctl abrir` gerou. As seções:
+Mantenha o cabeçalho que o `specctl open` gerou. As seções:
 
 - **`## Pedido`**: o que o usuário pediu, com as palavras dele quando houver, e as decisões dele que mudaram o rumo, com data.
-- **`## Contrato`**: uma linha por regra, `- [ ] nova area/chave: texto`. As ações são `nova`, `muda`, `vale`, `remove` e `entrega`; `specctl ajuda contrato` traz o formato.
+- **`## Contrato`**: uma linha por regra, `- [ ] nova area/chave: texto`. As ações são `nova`, `muda`, `vale`, `remove` e `entrega`; `specctl help contract` traz o formato.
   - Todo critério antigo aparece em pelo menos uma linha, com o id dele no fim do texto: `(AC-3)`. Critério que junta várias coisas vira várias linhas, todas com o id.
   - Texto que um teste consiga provar, com números e limites. O sentido e o alcance são os do critério antigo, inclusive o que ele exige e ainda não foi feito. Dúvida entre duas leituras? Fique com a mais exigente e anote.
   - `entrega` é para o que não se prova com teste automático: ensaio com sistema real, manual seguido por outra pessoa, portão de publicação.

@@ -13,7 +13,7 @@ describe('uso com o Codex', { concurrency: 3 }, () => {
     try {
       const skill = p.read('.agents/skills/spec/SKILL.md');
       assert.match(skill, /^---\nname: spec\ndescription: .+\n---\n/);
-      has(skill, 'Demanda: o que o usuário escreveu junto do comando.', '.agents/skills/spec-levantar/grande.md');
+      has(skill, 'Demanda: o que o usuário escreveu junto do comando.', '.agents/skills/spec-plan/grande.md');
       for (const name of fs.readdirSync(path.join(p.root, '.agents/skills'))) {
         lacks(p.read(`.agents/skills/${name}/SKILL.md`), '$ARGUMENTS', '`/spec', '.claude/', 'CLAUDE.md', 'allowed-tools');
         has(p.read(`.agents/skills/${name}/agents/openai.yaml`), 'allow_implicit_invocation: false');
@@ -44,8 +44,8 @@ describe('uso com o Codex', { concurrency: 3 }, () => {
       has(hookSpecificOutput.permissionDecisionReason, 'docs/archive/SPEC-20260101-1000-a/main.md é registro de SPEC encerrada');
       for (const harmless of [patch('src/pedidos.js'), { tool_name: 'Bash', tool_input: { command: 'cat docs/INDEX.md' } }]) assert.equal(call('PreToolUse', harmless).stdout, '');
       call('UserPromptSubmit', { prompt: '$spec quero frete grátis' });
-      call('UserPromptSubmit', { prompt: '[$spec-abrir](/x/SKILL.md) cupom de natal' });
-      const { out } = await run('node', ['scripts/specctl.mjs', 'abrir', 'Cupom', '--porte', 'P', '--areas', 'pedidos'], { cwd: p.root });
+      call('UserPromptSubmit', { prompt: '[$spec-open](/x/SKILL.md) cupom de natal' });
+      const { out } = await run('node', ['scripts/specctl.mjs', 'open', 'Cupom', '--size', 'P', '--areas', 'pedidos'], { cwd: p.root });
       has(p.read(/arquivo: (\S+)/.exec(out)[1]), '> cupom de natal');
       assert.equal(call('SessionStart', {}, os.tmpdir()).status, 0, 'fora de um projeto, o hook não faz nada');
     } finally {
