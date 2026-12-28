@@ -18,6 +18,19 @@ describe('teste', { concurrency: 5 }, () => {
     has((await p.sdd(['test'])).out, 'testes do que mudou (1 arquivo): ok, 1 teste', 'contrato: 1 de 1 com prova');
   });
 
+  caso('arquivo com ponto no nome (cupom.service.js) também traz os testes que o importam', async (p) => {
+    p.write('src/cupom.service.js', 'export const desconto = (total) => total * 0.9;\n');
+    p.write('test/desconto.test.js', "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { desconto } from '../src/cupom.service.js';\n\ntest('desconto diminui o total', () => {\n  assert.ok(desconto(100) < 100);\n});\n");
+    await p.git('add', '-A');
+    await p.git('commit', '-qm', 'cupom');
+    await p.spec();
+    p.patch('src/pedidos.js', 'LIMITE = 3', 'LIMITE = 4');
+    p.patch('src/cupom.service.js', '0.9', '0.8');
+    const { code, out } = await p.sdd(['test']);
+    assert.equal(code, 0, out);
+    has(out, 'testes do que mudou (2 arquivos): ok, 2 testes');
+  });
+
   caso('D7: a suíte completa não repete o que já passou no mesmo código', async (p) => {
     await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');

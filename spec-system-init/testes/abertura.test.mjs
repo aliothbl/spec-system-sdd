@@ -25,6 +25,12 @@ describe('abertura', { concurrency: 5 }, () => {
     has(p.read(`docs/active/${p.list('docs/active')[0]}/main.md`), '> # Título\n>\n> texto longo');
   });
 
+  caso('abre com a entrada em /dev/null, como no shell de um agente', async (p) => {
+    const { code, out } = await p.sdd(['open', 'Mínimo de itens', '--size', 'P', '--areas', 'pedidos'], null);
+    assert.equal(code, 0, out);
+    has(out, 'aberta: SPEC-');
+  });
+
   caso('o contrato pode ir junto na abertura, e já sai lacrado', async (p) => {
     const { code, out } = await p.sdd(['open', 'Mínimo de itens', '--size', 'P', '--areas', 'pedidos', '-'], `Pedido vazio não pode passar.\n\n${NOVA}## Fora\n- pedido negativo\n`);
     assert.equal(code, 0, out);

@@ -912,7 +912,7 @@ function affectedTests({ spec, areas, proofs, changed, near = false }) {
   }
   const support = changed.filter((file) => isTest(file) && exists(file) && !HAS_TESTS.test(read(file)));
   rustUsers(code).forEach((file) => files.add(file));
-  const modules = unique([...code.filter((file) => !file.endsWith('.rs')), ...support].map((file) => path.posix.basename(file).replace(/\.[^.]+$/, ''))).filter((name) => /^[\w-]{3,}$/.test(name) && name !== 'index');
+  const modules = unique([...code.filter((file) => !file.endsWith('.rs')), ...support].map((file) => path.posix.basename(file).replace(/\.[^.]+$/, ''))).filter((name) => /^[\w.-]{3,}$/.test(name) && name !== 'index');
   if (modules.length) {
     const names = modules.join('|');
     // -f -: com centenas de arquivos, o padrão não cabe na linha de comando
@@ -1716,7 +1716,8 @@ function readInput(explicit) {
     if (!explicit && process.stdin.isTTY) return resolve('');
     const chunks = [];
     const done = () => {
-      process.stdin.destroy();
+      // Fechar uma entrada que já terminou (/dev/null, arquivo) derruba o Node 24 e o 26 no próximo processo filho
+      if (!process.stdin.readableEnded) process.stdin.destroy();
       resolve(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim());
     };
     const timer = explicit ? null : setTimeout(done, 250);
