@@ -2844,9 +2844,37 @@ function mergeClosing(spec, input) {
   return saveSections(spec, { Memória: [...merged.values()].join('\n') });
 }
 
-const filesUnder = (dir) => fs.readdirSync(at(dir), { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? filesUnder(`${dir}/${entry.name}`) : [`${dir}/${entry.name}`]));
-/** O que mais há na pasta da SPEC (mapa, pesquisa, PRD, captura de tela), byte por byte. Só o estado da ferramenta fica para trás. */
-const attachments = (spec, target) => filesUnder(spec.dir).map((file) => file.slice(spec.dir.length + 1)).filter((name) => name !== 'main.md' && !name.startsWith('.estado/')).map((name) => [`${target}/${name}`, fs.readFileSync(at(spec.dir, name))]);
+const filesUnder = (dir, skip = new Set()) => fs.readdirSync(at(dir), { withFileTypes: true }).filter((entry) => !skip.has(`${dir}/${entry.name}`)).flatMap((entry) => (entry.isDirectory() ? filesUnder(`${dir}/${entry.name}`, skip) : [`${dir}/${entry.name}`]));
+/**
+ * O que mais há na pasta da SPEC. `files` (mapa, pesquisa, PRD, captura de tela) vai byte por byte. `ignored` é o que o git ignora, como o
+ * tmp/ de uma ferramenta: não entra em commit e pode ter gigabytes, então só muda de pasta, sem ninguém ler. O estado da ferramenta fica para trás.
+ */
+function attachments(spec, target) {
+  const hidden = new Set(gitList(['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--', spec.dir]).map((file) => file.replace(/\/$/, '')));
+  const files = [];
+  const ignored = [];
+  const visit = (dir) => {
+    for (const entry of fs.readdirSync(at(dir), { withFileTypes: true })) {
+      const file = `${dir}/${entry.name}`;
+      const name = file.slice(spec.dir.length + 1);
+      if (name === 'main.md' || name === '.estado') continue;
+      if (hidden.has(file)) ignored.push([file, `${target}/${name}`]);
+      else if (entry.isDirectory()) visit(file);
+      else files.push([`${target}/${name}`, fs.readFileSync(at(file))]);
+    }
+  };
+  visit(spec.dir);
+  return { files, ignored };
+}
+/** No destino a regra do .gitignore pode não valer: aí o que era só desta máquina entraria no próximo commit de tudo. */
+function ignoredLines(moves) {
+  if (!moves.length) return [];
+  const bare = moves.map(([, to]) => to).filter((to) => !git(['check-ignore', '-q', '--', to], { soft: true }).ok);
+  return [
+    `o que o git ignora foi junto, sem entrar no commit: ${moves.slice(0, 5).map(([, to]) => to).join(', ')}${moves.length > 5 ? ` e mais ${moves.length - 5}` : ''}`,
+    ...(bare.length ? [`atenção: no lugar novo o .gitignore não cobre ${bare.slice(0, 5).join(', ')}. Apague, ou acrescente a regra, antes de um git add de tudo`] : []),
+  ];
+}
 
 /** Grava tudo ou nada: se algo falhar no meio, os arquivos voltam a ser o que eram. */
 /**
@@ -2982,20 +3010,37 @@ function canWrite(file) {
 const draftDocs = (own = []) => new Set([...gitList(['diff', '--name-only', '--no-renames', '--relative', headCommit() || EMPTY_TREE]), ...untracked()].filter((file) => file.endsWith('.md') && !own.includes(file)));
 const leftLinks = (files) => (files.length ? [`link para a SPEC que mudou de pasta ficou como estava, porque o arquivo tem mudança sua ou está protegido: ${files.join(', ')}. Depois: ${TOOL} lint --fix`] : []);
 
-function transaction(writes, removals, action) {
+/** `moves`: o que só muda de pasta, sem ser lido nem copiado. */
+function transaction(writes, removals, action, moves = []) {
   const backup = new Map();
+  const moved = [];
+  const prune = (file) => {
+    for (let dir = path.dirname(at(file)); dir !== at('docs') && fs.existsSync(dir) && !fs.readdirSync(dir).length; dir = path.dirname(dir)) fs.rmdirSync(dir);
+  };
+  const relocate = (from, to) => {
+    fs.mkdirSync(path.dirname(at(to)), { recursive: true });
+    retry(() => fs.renameSync(at(from), at(to)));
+  };
   const keep = (file) => backup.set(file, exists(file) ? fs.readFileSync(at(file)) : null);
-  const gone = removals.flatMap((name) => (!exists(name) ? [] : fs.statSync(at(name)).isDirectory() ? filesUnder(name) : [name]));
+  const gone = removals.flatMap((name) => (!exists(name) ? [] : fs.statSync(at(name)).isDirectory() ? filesUnder(name, new Set(moves.map(([from]) => from))) : [name]));
   [...writes.keys(), ...gone].forEach(keep);
   try {
     for (const [file, content] of writes) write(file, content);
+    for (const [from, to] of moves) {
+      relocate(from, to);
+      moved.push([from, to]);
+    }
     for (const dir of removals) retry(() => fs.rmSync(at(dir), { recursive: true, force: true }));
     return action?.();
   } catch (error) {
+    for (const [from, to] of moved) {
+      relocate(to, from);
+      prune(to);
+    }
     for (const [file, content] of backup) {
       if (content === null) {
         fs.rmSync(at(file), { force: true });
-        for (let dir = path.dirname(at(file)); dir !== at('docs') && fs.existsSync(dir) && !fs.readdirSync(dir).length; dir = path.dirname(dir)) fs.rmdirSync(dir);
+        prune(file);
       } else {
         fs.mkdirSync(path.dirname(at(file)), { recursive: true });
         fs.writeFileSync(at(file), content);
@@ -3109,7 +3154,7 @@ commands.close = async (rest, flags) => {
 
   const plan = contract.length ? { problems: [], notes: [], texts: new Map(), counts: new Map() } : planMemory(spec, areas, changed);
   docs.push(...plan.problems, ...forgottenRequirements(spec).map((id) => `${id} está no pedido, e nenhuma linha o cita: cubra, ou diga em ## Fora por que não entra`));
-  docs.push(...secretsInDocs([[`${spec.dir}/main.md`, read(`${spec.dir}/main.md`)], ...attachments(spec, spec.dir), ...[...plan.texts].map(([name, text]) => [areaFile(name), text])]));
+  docs.push(...secretsInDocs([[`${spec.dir}/main.md`, read(`${spec.dir}/main.md`)], ...attachments(spec, spec.dir).files, ...[...plan.texts].map(([name, text]) => [areaFile(name), text])]));
   if (!isSmall(spec) && !spec.memory.length && !flags['no-memory']) docs.push('nada foi registrado para a próxima pessoa. Conte decisões, armadilhas e caminhos rejeitados (- area decisão: ...), ou confirme que não há com --no-memory');
 
   // Uma tentativa conta tudo o que falta: primeiro os testes do que mudou, depois as quebras, e a suíte inteira só com o resto em ordem.
@@ -3142,7 +3187,8 @@ commands.close = async (rest, flags) => {
   sections.push({ title: 'Fechamento', lines: closingSection(closed, { status, evidence: suite.evidence, explain, reason, plan, assumed, honored: alsoProven(spec, areas, proofs, changed) }).split('\n') });
   const archive = `docs/archive/${spec.id}`;
   const writes = new Map([[`${archive}/main.md`, joinSections(sections)], ...[...plan.texts].map(([name, text]) => [areaFile(name), text]), ['docs/INDEX.md', plan.index]]);
-  for (const [file, content] of attachments(spec, archive)) writes.set(file, content);
+  const { files: attached, ignored } = attachments(spec, archive);
+  for (const [file, content] of attached) writes.set(file, content);
   for (const { file, text } of stalePrograms({ [spec.id]: 'archive' })) writes.set(file, text);
   // O que a própria SPEC mudou vai no commit dela: não é rascunho.
   const links = movedLinks({ move: { from: spec.dir, to: archive }, writes, busy: draftDocs([...changed, ...spec.areas.map(areaFile)]) });
@@ -3152,7 +3198,7 @@ commands.close = async (rest, flags) => {
   const automatic = config.commit === 'automatico' && !flags['no-commit'];
   const message = commitMessage(spec.state('mensagem') ?? spec.title, spec.id);
   const claim = claimFile(spec.id);
-  const commit = transaction(writes, [spec.dir, claim], () => (automatic ? commitPaths([...changed, ...writes.keys(), ...spec.areas.map(areaFile), spec.dir, 'docs/future', 'docs/programs', claim], message) : null));
+  const commit = transaction(writes, [spec.dir, claim], () => (automatic ? commitPaths([...changed, ...writes.keys(), ...spec.areas.map(areaFile), spec.dir, 'docs/future', 'docs/programs', claim], message) : null), ignored);
 
   const leftovers = commit ? unique([...gitList(['diff', '--name-only', '--no-renames', '--relative', 'HEAD']), ...untracked()]) : [];
   say(
@@ -3160,6 +3206,7 @@ commands.close = async (rest, flags) => {
     `fechada: ${spec.id} → ${archive}/main.md`,
     `memória atualizada: ${[...plan.counts].map(([area, items]) => `${area} (${items.join(', ')})`).join('; ') || 'sem mudança'}`,
     ...plan.notes,
+    ...ignoredLines(ignored),
     ...leftLinks(links.left),
     ...(commit ? [`commit ${commit} na branch ${currentBranch()}, com código, memória e arquivo da SPEC; ${leftovers.length ? `fora dele: ${leftovers.slice(0, 6).join(', ')}` : 'a pasta ficou limpa'}. Já está tudo conferido: não precisa reabrir os arquivos`] : [`nada foi commitado${automatic ? '' : ' (commit manual): inclua o código e docs/ no mesmo commit, com a linha "Spec: ' + spec.id + '"'}`]),
     '',
@@ -3364,12 +3411,13 @@ commands.discard = async (rest, flags) => {
   }
   const sections = [...spec.sections.filter(({ title, lines }) => title === null || lines.join('').trim()), { title: 'Descarte', lines: [`${now()}: ${flags.reason}`] }];
   const discard = `docs/discard/${spec.id}`;
-  const writes = new Map([[`${discard}/main.md`, joinSections(sections)], ...attachments(spec, discard), ...[...editors].map(([area, editor]) => [areaFile(area), editor.text()])]);
+  const { files: attached, ignored } = attachments(spec, discard);
+  const writes = new Map([[`${discard}/main.md`, joinSections(sections)], ...attached, ...[...editors].map(([area, editor]) => [areaFile(area), editor.text()])]);
   for (const { file, text } of stalePrograms({ [spec.id]: 'discard' })) writes.set(file, text);
   const links = movedLinks({ move: { from: spec.dir, to: discard }, writes, busy: draftDocs() });
   for (const [file, text] of links.changed) writes.set(file, text);
-  transaction(writes, [spec.dir, claimFile(spec.id)]);
-  say(`descartada: docs/discard/${spec.id}/main.md${lessons.length ? `, com ${plural(lessons.length, 'aprendizado levado', 'aprendizados levados')} para as áreas` : ''}`, 'o código não foi tocado.', ...leftLinks(links.left));
+  transaction(writes, [spec.dir, claimFile(spec.id)], null, ignored);
+  say(`descartada: docs/discard/${spec.id}/main.md${lessons.length ? `, com ${plural(lessons.length, 'aprendizado levado', 'aprendizados levados')} para as áreas` : ''}`, 'o código não foi tocado.', ...ignoredLines(ignored), ...leftLinks(links.left));
   return 0;
 };
 

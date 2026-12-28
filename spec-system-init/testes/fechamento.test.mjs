@@ -178,6 +178,57 @@ describe('fechamento', { concurrency: 5 }, () => {
     assert.equal((await p.sdd(['close'])).code, 0);
   });
 
+  // O que as ferramentas do projeto gravam na pasta da SPEC e o git ignora: não é documento, pode ter segredo e gigabytes.
+  const comSobras = async (p, ignora = 'docs/**/tmp/\n*.log\n') => {
+    p.write('.gitignore', `${ignora}node_modules/\n`);
+    await p.git('add', '-A');
+    await p.git('commit', '-qm', 'ignora');
+    const id = await p.spec(undefined, NOVA);
+    p.prove('pedidos/minimo-um-item');
+    p.write(`docs/active/${id}/tmp/dados/env.txt`, 'password = "abc123def456ghi"\n');
+    p.write(`docs/active/${id}/evidencia/tela.txt`, 'a tela\n');
+    p.write(`docs/active/${id}/evidencia/rodada.log`, 'saída\n');
+    return id;
+  };
+  /** O mesmo número antes e depois: o arquivo mudou de pasta, ninguém o copiou. */
+  const numero = (p, phase, id) => fs.statSync(path.join(p.root, 'docs', phase, id, 'tmp/dados/env.txt'), { bigint: true }).ino;
+
+  caso('o que o git ignora na pasta da SPEC vai junto sem ser lido, e fica fora do commit', async (p) => {
+    const id = await comSobras(p);
+    const antes = numero(p, 'active', id);
+    const { code, out } = await p.sdd(['close']);
+    assert.equal(code, 0, out);
+    has(out, 'o que o git ignora foi junto, sem entrar no commit: ', `docs/archive/${id}/tmp`, 'a pasta ficou limpa');
+    lacks(out, 'atenção: no lugar novo');
+    assert.equal(numero(p, 'archive', id), antes);
+    assert.equal(p.read(`docs/archive/${id}/evidencia/rodada.log`), 'saída\n');
+    const saved = await p.git('show', '--name-only', '--format=', 'HEAD');
+    has(saved, `docs/archive/${id}/evidencia/tela.txt`);
+    lacks(saved, '/tmp/', 'rodada.log');
+    assert.deepEqual(p.list('docs/active').filter((name) => name.startsWith('SPEC-')), []);
+  });
+
+  caso('fechamento desfeito devolve também o que o git ignora', async (p) => {
+    const id = await comSobras(p);
+    const antes = numero(p, 'active', id);
+    p.write('.git/hooks/pre-commit', '#!/bin/sh\nexit 1\n');
+    fs.chmodSync(path.join(p.root, '.git/hooks/pre-commit'), 0o755);
+    assert.equal((await p.sdd(['close'])).code, 1);
+    assert.deepEqual(p.list('docs/archive'), []);
+    assert.equal(numero(p, 'active', id), antes);
+    assert.equal(p.read(`docs/active/${id}/evidencia/rodada.log`), 'saída\n');
+    assert.equal(p.read(`docs/active/${id}/evidencia/tela.txt`), 'a tela\n');
+  });
+
+  caso('avisa quando o .gitignore só cobria a pasta da SPEC aberta, e o discard leva do mesmo jeito', async (p) => {
+    const id = await comSobras(p, 'docs/active/**/tmp/\n*.log\n');
+    const { code, out } = await p.sdd(['discard', '--reason', 'mudou o plano']);
+    assert.equal(code, 0, out);
+    has(out, `atenção: no lugar novo o .gitignore não cobre docs/discard/${id}/tmp.`);
+    assert.ok(p.has(`docs/discard/${id}/tmp/dados/env.txt`) && p.has(`docs/discard/${id}/evidencia/tela.txt`));
+    assert.ok(!p.has(`docs/active/${id}`));
+  });
+
   caso('não leva junto o que o usuário tinha preparado para outro commit', async (p) => {
     p.write('notas.txt', 'coisa minha\n');
     await p.git('add', 'notas.txt');

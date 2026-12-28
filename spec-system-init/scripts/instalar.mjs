@@ -164,6 +164,9 @@ const fromAbove = (command) => `node -e "const p=require('path'),f='scripts/spec
 /** A pergunta com opções é do Claude Code. No Codex o hook não teria o que ouvir, e evento que ele não conhece pode invalidar o arquivo inteiro. */
 const codexHooks = ({ PostToolUse, ...hooks }) => Object.fromEntries(Object.entries(hooks).map(([event, entries]) => [event, entries.map((entry) => ({ ...entry, hooks: entry.hooks.map((hook) => ({ ...hook, command: fromAbove(/(\w+)$/.exec(hook.command)[1]) })) }))]));
 
+/** O nome do repositório no servidor: o da pasta muda em cada clone e worktree. */
+const repositoryName = (url) => /([^/:\\]+?)(?:\.git)?[/\\]?$/.exec(url?.trim() ?? '')?.[1];
+
 export function install(root, options = {}) {
   const at = (...parts) => path.join(root, ...parts);
   const written = [];
@@ -194,7 +197,7 @@ export function install(root, options = {}) {
     ...previous,
     schema: 'sdd-5',
     versao: '5.0.0',
-    projeto: options.nome ?? previous.projeto ?? readJson(at('package.json'), {}).name ?? path.basename(path.resolve(root)),
+    projeto: options.nome ?? previous.projeto ?? readJson(at('package.json'), {}).name ?? repositoryName(git('remote', 'get-url', 'origin').stdout) ?? path.basename(path.resolve(root)),
     comandos: commands,
     provas: options.provas ?? previous.provas ?? PROOFS,
     provas_lentas: options.lentas ?? previous.provas_lentas ?? SLOW,

@@ -11,6 +11,7 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -593,7 +594,9 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   // Se a constituição voltou numa branch antiga, só o que ela tem de novo entra: o resto já está na área, talvez reescrito.
   const migrated = (file) => (done && manifest.migrado_de ? git('show', `${manifest.migrado_de}:${file}`).stdout ?? '' : '');
   const oldPrinciples = new Set(readPrinciples(migrated('docs/CONSTITUTION.md')).map(({ text }) => text));
-  const oldFlows = new Set(readArchitecture(migrated('docs/ARCHITECTURE.md')).flows);
+  // E o que o lado da v5 já dizia no último merge, mesmo reescrito depois da migração, não foi a branch antiga que trouxe.
+  const ours = (done ? git('log', '-1', '--merges', '--format=%P').stdout.trim().split(' ') : []).filter((side) => side && /"schema":\s*"sdd-5"/.test(git('show', `${side}:docs/.spec-system.json`).stdout ?? ''));
+  const oldFlows = new Set([migrated('docs/ARCHITECTURE.md'), ...ours.map((side) => git('show', `${side}:docs/ARCHITECTURE.md`).stdout ?? '')].flatMap((text) => readArchitecture(text).flows));
   const principles = readPrinciples(read('docs/CONSTITUTION.md')).filter(({ text }) => !oldPrinciples.has(text));
   const flows = architecture.flows.filter((flow) => !oldFlows.has(flow));
   if (principles.length || flows.length) {
@@ -628,8 +631,7 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   if (!architecture.loose.length) moved.set('docs/ARCHITECTURE.md', 'docs/INDEX.md');
   for (const id of future) {
     const dir = `docs/${open.includes(id) ? 'active' : 'future'}/${id}`;
-    if (slugOf.has(id)) notes.push(`docs/future/${slugOf.get(id)}.md: uma branch antiga mudou esta demanda no formato velho, e o texto dela entrou por cima. Confira no git diff se nada do que estava aqui se perdeu`);
-    else slugOf.set(id, freeSlug(taken, id.replace(/^SPEC-\d{8}-\d{4}-?/, '').replace(/-/g, ' ') || id));
+    if (!slugOf.has(id)) slugOf.set(id, freeSlug(taken, id.replace(/^SPEC-\d{8}-\d{4}-?/, '').replace(/-/g, ' ') || id));
     const demand = `docs/future/${slugOf.get(id)}`;
     for (const place of [dir, ...['main', 'state', 'memory', 'digest'].map((name) => `${dir}/${name}.md`)]) moved.set(place, `${demand}.md`);
     moved.set(`${dir}/journal.md`, `${demand}.md`);
@@ -691,6 +693,27 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
     writes.set(place, `${text.trimEnd()}\n\n> Da versão antiga. A ordem e as dependências que valem agora estão em docs/programs e em cada demanda de docs/future.\n`);
     notes.push(`o que docs/ROADMAP.md dizia além da ordem foi para ${place}. O que ainda manda em alguma demanda, leve para ela em docs/future`);
   }
+  /** A demanda guardada mudou aqui e na branch antiga: junta as duas, a partir do texto que a migração tinha escrito. */
+  const reconcile = (place, stored, fresh) => {
+    const first = git('log', '--diff-filter=A', '--format=%H', '--', place).stdout.trim().split('\n').pop();
+    const base = first ? normalize(git('show', `${first}:${place}`).stdout ?? '') : '';
+    if (base && base.trim() === stored.trim()) return fresh;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdd-demanda-'));
+    try {
+      const files = [stored, base, fresh].map((text, index) => {
+        const file = path.join(dir, String(index));
+        fs.writeFileSync(file, `${text.trimEnd()}\n`);
+        return file;
+      });
+      const merged = base ? git('merge-file', '-p', ...files) : { status: 1 };
+      notes.push(merged.status === 0
+        ? `${place}: mudou aqui e na branch antiga, e as duas mudanças ficaram. Confira no git diff`
+        : `${place}: mudou aqui e na branch antiga, no mesmo trecho, e vale o texto da branch. Confira no git diff o que estava aqui e traga de volta o que ainda serve`);
+      return merged.status === 0 ? merged.stdout : fresh;
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
   const order = withoutComments(read('docs/ROADMAP.md')).split('\n').map((line) => /^\s*(?:\d+[.)]|[-*])\s*(SPEC-\d{8}-\d{4}[\w-]*)/.exec(line)?.[1]).filter(Boolean).map(specOf);
   for (const id of future) {
     const dir = `docs/${open.includes(id) ? 'active' : 'future'}/${id}`;
@@ -709,7 +732,8 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
     const extras = walk(dir).filter((file) => file.endsWith('.md') && !/\/(?:main|journal|state|memory|digest)\.md$/.test(file) && !moved.has(file)).map((file) => ({ name: file.slice(dir.length + 1), text: read(file) }));
     const text = futureText({ main, id, extras, depends: waits, built, order: order.indexOf(id) + 1 || position.get(id) || Number(storedField('Ordem')) || null, kept: moves.some(([file]) => file.startsWith(`${dir}/`)), program: programOf.get(id) ?? (storedField('Programa') || null) ?? /^\*\*Programa(?::\*\*|\*\*:)\s*([a-z0-9][\w-]*)/m.exec(main)?.[1] ?? null, notes: researchNotes({ memory: read(`${dir}/memory.md`), journal: read(`${dir}/journal.md`), state: read(`${dir}/state.md`) }), open: open.includes(id) });
     const place = `docs/future/${slugOf.get(id)}.md`;
-    writes.set(place, rebase(elsewhere.has(id) ? `${text}\nEspera também, em outro repositório: ${elsewhere.get(id).join(', ')}.\n` : text, `${dir}/main.md`, place, moved, exists));
+    const fresh = rebase(elsewhere.has(id) ? `${text}\nEspera também, em outro repositório: ${elsewhere.get(id).join(', ')}.\n` : text, `${dir}/main.md`, place, moved, exists);
+    writes.set(place, stored ? reconcile(place, stored, fresh) : fresh);
     removals.push(dir);
   }
   const seen = new Set(done && manifest.migrado_de ? git('ls-tree', '-d', '--name-only', manifest.migrado_de, 'docs/archive/').stdout.split('\n').map((dir) => path.posix.basename(dir)) : []);

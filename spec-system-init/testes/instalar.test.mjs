@@ -81,6 +81,18 @@ describe('convivência com o que já existe', () => {
     has(p.read('docs/.spec-system.json'), '"aprovacao": "usuario"');
   });
 
+  it('sem package.json, o nome é o do repositório no servidor, não o da pasta deste clone', async () => {
+    const root = folder({ 'go.mod': 'module loja\n' });
+    try {
+      await run('git', ['init', '-q', root]);
+      await run('git', ['-C', root, 'remote', 'add', 'origin', 'git@example.com:equipe/loja-virtual.git']);
+      install(root);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'docs/.spec-system.json'), 'utf8')).projeto, 'loja-virtual');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   caso('workflow que já chama o specctl fica como o projeto o ajustou, e a saída diz; o que falta ou não chama é o do kit', async (p) => {
     const gate = '.github/workflows/docs-gate.yml';
     const update = () => run(process.execPath, [path.join(KIT, 'scripts/instalar.mjs'), '.'], { cwd: p.root });

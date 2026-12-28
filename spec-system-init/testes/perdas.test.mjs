@@ -167,6 +167,46 @@ describe('migração sem perda', { concurrency: 4 }, () => {
     assert.equal(p.read('.github/workflows/docs-gate.yml'), GATE);
     has((await p.sdd('lint')).out, 'sem erros');
   });
+
+  const demanda = 'docs/future/outra.md';
+  /** Uma branch antiga mudou a demanda; a principal migrou e mudou o que `depois` disser. Devolve os avisos do --restos. */
+  const voltaDaBranch = async (p, depois) => {
+    const old = 'docs/future/SPEC-20260401-0900-outra/main.md';
+    await p.git('switch', '-qc', 'antiga');
+    p.write(old, FILES[old].replace('Outra.\n', 'Outra, com o prazo da branch.\n'));
+    await p.save('a branch muda');
+    await p.git('switch', '-q', 'main');
+    migrate(p.root);
+    await p.save('v5');
+    depois();
+    await p.save('a principal muda');
+    await run('git', ['merge', '-q', 'antiga'], { cwd: p.root });
+    await p.save('merge');
+    return migrate(p.root, { leftovers: true }).notes.join('\n');
+  };
+  example('demanda que mudou aqui e na branch antiga fica com as duas mudanças', async (p) => {
+    const notes = await voltaDaBranch(p, () => p.write(demanda, `${p.read(demanda).trimEnd()}\n\n## Condição\n\nSó depois do piloto.\n`));
+    has(p.read(demanda), 'com o prazo da branch', 'Só depois do piloto.');
+    has(notes, `${demanda}: mudou aqui e na branch antiga, e as duas mudanças ficaram`);
+  });
+  example('no mesmo trecho vale a branch, com aviso; e o que só ela mudou entra sem aviso', async (p) => {
+    const notes = await voltaDaBranch(p, () => p.write(demanda, p.read(demanda).replace('Outra.\n', 'Outra, com o prazo daqui.\n')));
+    has(p.read(demanda), 'com o prazo da branch');
+    lacks(p.read(demanda), '<<<<<<<', 'com o prazo daqui');
+    has(notes, `${demanda}: mudou aqui e na branch antiga, no mesmo trecho`);
+    const other = await project();
+    try {
+      lacks(await voltaDaBranch(other, () => other.write('tools/y.mjs', '// anda\n')), 'mudou aqui e na branch antiga');
+      has(other.read(demanda), 'com o prazo da branch');
+    } finally {
+      other.remove();
+    }
+  });
+  example('fluxo reescrito no ARCHITECTURE.md depois da migração não volta como se a branch o trouxesse', async (p) => {
+    const notes = await voltaDaBranch(p, () => p.write('docs/ARCHITECTURE.md', p.read('docs/ARCHITECTURE.md').replace('Compra: web → api', 'Compra: web → api → fila')));
+    lacks(notes, 'fluxo novo');
+    assert.equal(p.read('docs/features/projeto.md').match(/Compra: web/g).length, 1);
+  });
 });
 
 describe('peças da migração', () => {
