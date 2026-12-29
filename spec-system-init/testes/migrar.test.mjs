@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { parseArea } from '../templates/scripts/specctl.mjs';
-import { cleanEntry, futureText, migrate, migrateArea, oldVersion, readArchitecture, readNote, readPrinciples, programText, roadmapSaysMore } from '../scripts/migrar.mjs';
+import { cleanEntry, futureText, migrate, migrateArea, oldVersion, readArchitecture, readNote, readPrinciples, programText, roadmapSaysMore, roadmapText } from '../scripts/migrar.mjs';
 import { has, lacks, run } from './apoio.mjs';
 
 const AREA_V4 = `# Feature: pedidos
@@ -123,6 +123,11 @@ describe('o resto da memória', () => {
     assert.equal(text, '**Ordem:** 2\n**Depende de:** base\n\n# Domínio próprio\n\nCliente usa o domínio dele.\n\n## Objetivo\n\nTrazer clientes grandes.\n\n## Critério de aceite\n\n- CNAME confere (como se conferia: `npm t`)\n');
   });
 
+  it('critério cumprido diz quando e com que prova, e das palavras-chave ficam as que a busca não acharia sem elas', () => {
+    const text = futureText({ id: 'SPEC-20260301-0900-dominio-proprio', main: '# SPEC-20260301-0900: Domínio próprio\n\n**Status:** draft\n**Keywords:** dominio-proprio, p1, api/loja, cname, dns\n**Features:** api/loja\n\n## Critério de aceite\n- [ ] CNAME confere | verify: `npm t`\n- [x] Certificado emitido | evidence: manual @ana (2026-03-02 10:20, commit `abc1234`, evidence: journal, entrada (a segunda) do dia)\n- [x] Tela pronta. (2026-03-02 11:00, commit `abc1234`)\n- [x] Aviso ao cliente (só o novo)\n  - [ ] por e-mail\n' });
+    has(text, '- **Palavras-chave:** cname, dns\n', '- CNAME confere (como se conferia: `npm t`)\n- Cumprido em 2026-03-02 10:20, commit `abc1234`: Certificado emitido (como se conferia: manual @ana). Prova: journal, entrada (a segunda) do dia\n- Cumprido em 2026-03-02 11:00, commit `abc1234`: Tela pronta.\n- Cumprido: Aviso ao cliente (só o novo)\n  - por e-mail\n');
+  });
+
   it('texto corrido entre o cabeçalho e a primeira seção da SPEC planejada fica', () => {
     const text = futureText({ main: '# SPEC-20260301-0900-frete\n\n**Status**: draft\n**Ordem proposta**: 2/4\n\nReservada: só depois da entrega\nem curso.\n\n- espera o ok do dono\n\n---\n\n## Objetivo\n\nFrete.\n' });
     assert.equal(text, '# Frete\n\n- **Ordem proposta**: 2/4\n\nReservada: só depois da entrega\nem curso.\n\n- espera o ok do dono\n\n## Objetivo\n\nFrete.\n');
@@ -184,10 +189,10 @@ describe('projeto inteiro', { concurrency: 3 }, () => {
       has(read('docs/features/frete.md'), '**Arquivos principais:** src/frete/**', '- **acima-10-kg-custa-50**');
       has(read('docs/features/pedidos.md'), '**Keywords:** pedido, compra, compras');
       has(read('docs/future/segunda.md'), '**Ordem:** 1\n**Depende de:** primeira');
-      has(read('docs/future/aceitos-incompletos.md'), '- exportar em PDF (SPEC-20260101-1000): "deixa pra v2" 2026-01-01 11:00');
+      has(read('docs/future/aceitos-incompletos.md'), '# Critérios aceitos incompletos', '- exportar em PDF ([SPEC-20260101-1000-a](../archive/SPEC-20260101-1000-a/main.md)): "deixa pra v2" 2026-01-01 11:00');
       const manifest = JSON.parse(read('docs/.spec-system.json'));
       assert.deepEqual([manifest.schema, manifest.comandos.suite, manifest.comandos.lint, manifest.ramos_protegidos], ['sdd-5', 'npm test', 'eslint .', ['main', 'release']]);
-      has(notes.join('\n'), 'e2e separado', 'docs/rules/nossa.md', '.claude/skills/cria-prd ficou', 'seções próprias mantidas: Zona protegida');
+      has(notes.join('\n'), 'Em docs/features/projeto.md: nada-segredo-codigo', 'e2e separado', 'docs/rules/nossa.md', '.claude/skills/cria-prd ficou', 'seções próprias mantidas: Zona protegida');
       lacks(read('.claude/settings.json'), 'session-close');
       has(read('CLAUDE.md'), 'Como se trabalha aqui', 'Loja.');
       lacks(read('CLAUDE.md'), 'HARD BANS');
@@ -271,6 +276,53 @@ describe('projeto inteiro', { concurrency: 3 }, () => {
     }
   });
 
+  it('demanda citada pelo id vira link nos documentos vivos; registro, código e origem de regra ficam', async () => {
+    const id = 'SPEC-20260301-0900-primeira';
+    const root = await oldProject({
+      ...V4,
+      'docs/features/frete.md': `${V4['docs/features/frete.md']}- O expresso fica com a ${id}.\n- A tela é da \`SPEC-20260301-0900\`. (${id})\n\n## Prova\n\nVeja [a ${id}](../future/${id}/main.md) e \`evidence/${id}.json\`.\n\n\`\`\`\nabrir ${id}\n\`\`\`\n`,
+      'docs/runbooks/x.md': `Falta a ${id}, e a SPEC-20260101-1000-a já fechou.\n`,
+      'docs/archive/SPEC-20260101-1000-a/main.md': `# SPEC-20260101-1000: A\n\nFicou para a ${id}.\n`,
+      'docs/future/SPEC-20260302-0900-segunda/main.md': `# SPEC-20260302-0900: Segunda\n\n## Objetivo\n\nDepois da ${id}, conforme R.6.2.\nSem a ${id}, nada: ver LOG e R.6.2.\n`,
+      'pacote/LEIAME.md': `Falta a ${id}.\n`,
+    });
+    const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
+    try {
+      const notes = migrate(root).notes.join('\n');
+      const link = '[primeira](../future/primeira.md)';
+      has(read('docs/features/frete.md'), `O expresso fica com a ${link}.`, `A tela é da ${link}. (SPEC-20260301-0900)`, `[a ${id}](../future/primeira.md) e \`evidence/${id}.json\``, `abrir ${id}\n`);
+      assert.equal(read('docs/runbooks/x.md'), `Falta a ${link}, e a SPEC-20260101-1000-a já fechou.\n`);
+      has(read('docs/archive/SPEC-20260101-1000-a/main.md'), `Ficou para a ${id}.`);
+      has(read('docs/future/segunda.md'), 'Depois da [primeira](primeira.md), conforme');
+      has(read('docs/future/primeira.md'), `Id na versão antiga: ${id}`);
+      assert.equal(read('pacote/LEIAME.md'), `Falta a ${id}.\n`);
+      has(notes, 'fora de docs/, e ficaram como estavam: pacote/LEIAME.md', 'docs/future/segunda.md: "R.6.2" (linhas 9, 10), "LOG" (linha 10)');
+      has((await run('node', ['scripts/specctl.mjs', 'lint'], { cwd: root })).out, 'sem erros');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  it('critério aceito incompleto: o que foi para outra SPEC não se repete, e o herdado de uma em outra aparece uma vez', async () => {
+    const spec = (name, line) => ({ [`docs/archive/SPEC-2026010${name}/main.md`]: `# ${name}\n\n- [ ] ${line}\n` });
+    const root = await oldProject({
+      ...V4,
+      ...spec('2-1000-b', 'Carga de 1 h, com o roteiro da SPEC de origem. [aceito-incompleto: "sem carga" 2026-01-02 11:00] | evidence: manual @ana'),
+      ...spec('3-1000-c', 'Carga de 1 h, com o roteiro da SPEC-20260102-1000-b. | evidence: manual @ana [aceito-incompleto: "de novo não" 2026-01-03 11:00]'),
+      ...spec('4-1000-d', 'Testar no Windows → SPEC-20260301-0900-primeira [aceito-incompleto: "na primeira" 2026-01-04 11:00]'),
+      ...spec('5-1000-e', 'Testar no Mac → SPEC-20250101-0900-sumida [aceito-incompleto: "depois" 2026-01-05 11:00]'),
+    });
+    try {
+      migrate(root);
+      const text = fs.readFileSync(path.join(root, 'docs/future/aceitos-incompletos.md'), 'utf8');
+      const at = (id) => `[${id}](../archive/${id}/main.md)`;
+      has(text, 'estão nela, e não aqui: 1 em [primeira](primeira.md).', `- Carga de 1 h, com o roteiro da SPEC-20260102-1000-b. (aceito 2 vezes): ${at('SPEC-20260102-1000-b')}, "sem carga" 2026-01-02 11:00; ${at('SPEC-20260103-1000-c')}, "de novo não" 2026-01-03 11:00\n`, '- Testar no Mac → SPEC-20250101-0900-sumida (');
+      lacks(text, 'evidence:', 'Windows');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
   it('mantém o aviso de SPEC que está em outra branch, e o v5 o lê', async () => {
     const flying = 'SPEC-20260401-0900-prazo';
     const claim = (id) => `# Claim — ${id}\n\n**SPEC:** ${id}\n**Título:** Prazo\n**Owner:** @ana\n**Branch:** feature/prazo\n**Features:** pedidos\n**Ativada em:** 2026-04-01 09:00\n`;
@@ -327,6 +379,8 @@ describe('projeto inteiro', { concurrency: 3 }, () => {
   it('anotação no roadmap também não se perde; lista pura não vira arquivo', async () => {
     assert.equal(roadmapSaysMore(V4['docs/ROADMAP.md']), false);
     assert.equal(roadmapSaysMore(''), false);
+    assert.equal(roadmapSaysMore(roadmapText(`# R\n\nPriorização humana de SPECs future sem programa.\n\nA ordem vem de \`node scripts/specctl.mjs next\`\ne sai em PROGRAMS.md.\n\n1. SPEC-20260302-0900-segunda\n`)), false);
+    has(roadmapText('Só depois de março.\n\n- Frete. Ver PROGRAMS.md'), 'Só depois de março.', '- Frete.');
     const root = await oldProject({ ...V4, 'docs/ROADMAP.md': `${V4['docs/ROADMAP.md']}3. Frete internacional, depois de março. Ver [loja](programs/loja.md), [outros](PROGRAMS.md) e [a segunda](future/SPEC-20260302-0900-segunda/main.md)\n`, 'docs/PROGRAMS.md': '# P\n', 'docs/guides/roadmap.md': '# Guia que já existia\n' });
     try {
       has(migrate(root).notes.join('\n'), 'foi para docs/guides/roadmap-v4.md');

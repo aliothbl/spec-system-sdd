@@ -29,6 +29,16 @@ describe('citações nos testes', () => {
     assert.equal(dropped, 1);
   });
 
+  it('teste colado no de cima ganha uma linha em branco antes da citação; no começo de um bloco, não', () => {
+    const wanted = new Map([['a_test.go', new Map([['TestA', new Set(['pedidos/a'])], ['TestB', new Set(['pedidos/b'])]])]]);
+    const go = 'package a\n\nfunc (a) Fecha() error { return nil }\nfunc TestA(t *testing.T) {\n}\nfunc TestB(t *testing.T) {\n}\n';
+    const text = citeRules(new Map([['a_test.go', go]]), wanted, owns).changed.get('a_test.go');
+    assert.equal(text, 'package a\n\nfunc (a) Fecha() error { return nil }\n\n// pedidos/a\nfunc TestA(t *testing.T) {\n}\n\n// pedidos/b\nfunc TestB(t *testing.T) {\n}\n');
+    assert.equal(citeRules(new Map([['a_test.go', text]]), wanted, owns).changed.size, 0);
+    const js = "describe('x', () => {\n  it('um', () => {});\n});\n";
+    has(citeRules(new Map([['a.test.js', js]]), new Map([['a.test.js', new Map([['um', new Set(['pedidos/a'])]])]]), owns).changed.get('a.test.js'), "describe('x', () => {\n  // pedidos/a\n  it('um'");
+  });
+
   it('acha o teste pelo nome da função ou pelo título', () => {
     assert.equal(findTest(['fn prazo_longo() {}', 'fn prazo() {}'], 'a.rs', 'prazo'), 1);
     assert.equal(findTest(['def test_prazo(self):'], 'a.py', 'test_prazo'), 0);
@@ -240,6 +250,34 @@ describe('do texto antigo à forma nova', { concurrency: 4 }, () => {
       await rewrite('montar');
       has(read(guide), '[região](../../active/SPEC-20260301-0900-frete-por-regiao/main.md#objetivo)');
       assert.equal(read(guide).split('Veja [região]').length, 2, 'o trecho aparece uma vez só');
+    } finally {
+      project.remove();
+    }
+  });
+
+  it('SPECs do mesmo minuto não se confundem: a regra e o trecho vão para a pasta citada pelo nome', async () => {
+    const twin = 'SPEC-20260101-1000-aviso';
+    const project = await oldProject({ ...OLD.v2, [`docs/archive/${twin}/main.md`]: `# ${twin}\n\n**Status**: done\n` });
+    const { read, write, exists, rewrite, refuses } = project;
+    const cite = (id) => {
+      write('.reescrita/areas/pedidos.md', area('pedidos', 'src/pedidos.js', [PRAZO.replace('SPEC-20260101-1000', id)]).replace('## Gotchas\n', `## Gotchas\n\n- **dia-corrido** — O prazo conta dia corrido, e não dia útil. (${id})\n`));
+      write('.reescrita/destinos/pedidos.tsv', read('.reescrita/destinos/pedidos.tsv').replace(/SPEC-\S+/g, id));
+    };
+    try {
+      await project.migrate('.');
+      await project.commit('v5');
+      await rewrite('preparar');
+      writeAreas(project);
+      cite('SPEC-20260101-1000');
+      const why = 'SPEC-20260101-1000 não está no arquivo, ou outra SPEC tem a mesma data e hora: use o nome inteiro da pasta';
+      has(await refuses('conferir', 'pedidos'), `pedidos/prazo-devolucao: ${why}`, `pedidos/dia-corrido: ${why}`, '"SPEC-20260101-1000" não está no arquivo');
+      cite('SPEC-20260101-1000-prazo');
+      has(await rewrite('conferir', 'pedidos'), 'sem erros');
+      has(await rewrite('montar'), '1 SPEC arquivada com o contrato', 'sem erros');
+      has(read('docs/archive/SPEC-20260101-1000-prazo/main.md'), '- [x] nova pedidos/prazo-devolucao');
+      assert.ok(exists('docs/archive/SPEC-20260101-1000-prazo/fechamento-pedidos.md'));
+      lacks(read(`docs/archive/${twin}/main.md`), '## Contrato');
+      assert.equal(exists(`docs/archive/${twin}/fechamento-pedidos.md`), false);
     } finally {
       project.remove();
     }

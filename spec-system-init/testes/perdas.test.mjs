@@ -90,7 +90,7 @@ describe('migração sem perda', { concurrency: 4 }, () => {
     const { notes } = migrate(p.root);
     const area = p.read('docs/features/fila.md');
     has(area, `Cada item sai uma vez. (${SAME[1]})`, 'O lote tem 10 itens. (SPEC-20260301-0900)', `Um banco só. (${SAME[0]})`, '**Arquivos principais:** core/leitura/**, core/envio/**\n');
-    has(p.read('docs/future/aceitos-incompletos.md'), `- PDF (${SAME[0]}): "deixa"`);
+    has(p.read('docs/future/aceitos-incompletos.md'), `- PDF ([${SAME[0]}](../archive/${SAME[0]}/main.md)): "deixa"`);
     has(p.read('docs/features/projeto.md'), 'Nada de segredo no código (dono, 2026-01-02)');
     has(p.read(`docs/archive/${SAME[0]}/main.md`), '[princípio](../../features/projeto.md)');
     const key = /\*\*(cada-item[\w-]*)\*\*/.exec(area)[1];
@@ -201,6 +201,40 @@ describe('migração sem perda', { concurrency: 4 }, () => {
     } finally {
       other.remove();
     }
+  });
+  example('demanda escrita por uma versão anterior do kit e acertada à mão: só entra o que a branch mudou', async (p) => {
+    const old = 'docs/future/SPEC-20260401-0900-outra/main.md';
+    p.write(old, `${FILES[old].trimEnd()}\n\n## Critérios\n\n- [x] Tela pronta (2026-04-02 10:00, commit \`abc1234\`)\n- [ ] Prazo de 10 dias\n\n## Riscos\n\nPouco tempo.\n`);
+    await p.save('critérios');
+    await p.git('switch', '-qc', 'antiga');
+    p.write(old, p.read(old).replace('Pouco tempo.', 'Pouco tempo, e um só fornecedor.'));
+    await p.save('a branch muda');
+    await p.git('switch', '-qc', 'parada', 'main');
+    p.write('tools/z.mjs', '// anda\n');
+    p.write(old, `${p.read(old)} `);
+    await p.save('toca o arquivo sem mudar o texto');
+    await p.git('switch', '-q', 'main');
+    migrate(p.root);
+    const before = '- [x] Tela pronta (2026-04-02 10:00, commit `abc1234`)';
+    const converted = p.read(demanda);
+    has(converted, '- Cumprido em 2026-04-02 10:00');
+    p.write(demanda, converted.replace(/- Cumprido em .*/, before));
+    await p.save('v5, com o texto que a versão anterior escrevia');
+    p.write(demanda, p.read(demanda).replace(before, '- Tela pronta desde abril').replace('10 dias', '15 dias'));
+    await p.save('acertos à mão');
+    const bring = async (branch) => {
+      await run('git', ['merge', '-q', branch], { cwd: p.root });
+      p.write(old, await p.git('show', `${branch}:${old}`));
+      await p.save(`merge de ${branch}`);
+      return migrate(p.root, { leftovers: true }).notes.join('\n');
+    };
+    const mine = p.read(demanda);
+    lacks(await bring('parada'), 'mudou aqui e na branch antiga');
+    assert.equal(p.read(demanda), mine);
+    await p.save('nada da branch parada');
+    const notes = await bring('antiga');
+    has(p.read(demanda), '- Tela pronta desde abril', '15 dias', 'Pouco tempo, e um só fornecedor.');
+    has(notes, 'e as duas mudanças ficaram');
   });
   example('fluxo reescrito no ARCHITECTURE.md depois da migração não volta como se a branch o trouxesse', async (p) => {
     const notes = await voltaDaBranch(p, () => p.write('docs/ARCHITECTURE.md', p.read('docs/ARCHITECTURE.md').replace('Compra: web → api', 'Compra: web → api → fila')));

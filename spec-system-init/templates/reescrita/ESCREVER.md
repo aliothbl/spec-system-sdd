@@ -46,7 +46,7 @@ Nos nomes de arquivo, a barra de uma área vira `--` (`loja/caixa` → `loja--ca
 - **Regra** é comportamento que alguém poderia quebrar sem perceber: uma ou duas frases, com números, limites, nomes exatos de comando, campo ou erro, e a exceção se houver. Um comportamento por linha. Diga o que o sistema faz hoje, não como chegou lá.
 - **Decisão** é escolha com motivo e custo. **Gotcha** é armadilha que já custou caro ou que o código não mostra. **Rejeitado** é caminho descartado, com o motivo.
 - **Chave:** minúsculas, sem acento, com hífen, até 5 palavras, diz o assunto. Não se repete na área.
-- **SPEC de origem:** a que fez a regra ser o que é hoje, entre parênteses no fim. Trecho antigo às vezes cita só os últimos dígitos: ache a pasta em `docs/archive`. Se o original traz o id inteiro, com o nome, mantenha: há outra SPEC do mesmo minuto. Sem origem conhecida, não ponha nada.
+- **SPEC de origem:** a que fez a regra ser o que é hoje, entre parênteses no fim. Trecho antigo às vezes cita só os últimos dígitos: ache a pasta em `docs/archive`. Se outra pasta tem a mesma data e hora, use o nome inteiro da certa. Sem origem conhecida, não ponha nada.
 - Nada de texto corrido fora das quatro seções. Tudo o que vale hoje no original vira item: nenhuma regra, limite, decisão ou armadilha viva pode se perder. Não junte várias numa frase vaga, e não registre o que se vê batendo o olho no código.
 - Pendência ou "ainda não" só entra se continua verdade no código, dita como limite atual.
 - Mais de 60 regras: divida por assunto em `areas/<área>/<parte>.md`, cada parte com o formato completo, e deixe em `areas/<área>.md` o que é comum. Nas provas e nos destinos, a chave leva a parte: `<parte>/<chave>`.
@@ -55,7 +55,7 @@ Nos nomes de arquivo, a barra de uma área vira `--` (`loja/caixa` → `loja--ca
 **2. `.reescrita/provas/<área>.tsv`**: uma linha por prova, `<chave><TAB><arquivo>::<teste>`. O teste é o nome da função ou, em JavaScript e TypeScript, o título exato. Ele precisa falhar se a regra for quebrada: abra-o e leia a asserção. Até 3 provas por regra; um teste pode provar mais de uma. Regra sem teste fica fora do arquivo.
 
 **3. `.reescrita/destinos/<área>.tsv`**: uma linha por trecho, `P001<TAB><chaves dos itens que ele gerou ou confirmou, separadas por vírgula, ou -><TAB><casa>`. A casa é onde o texto original, inteiro, vai morar quando a área ficar só com os itens:
-- `SPEC-AAAAMMDD-HHMM`: o trecho conta o que uma SPEC fez ou decidiu. Se fala de várias, a principal;
+- `SPEC-AAAAMMDD-HHMM`: o trecho conta o que uma SPEC fez ou decidiu. Se fala de várias, a principal; se outra tem a mesma data e hora, o nome inteiro da pasta;
 - `guia`: material de referência que não é de uma SPEC (tabela, análise, explicação longa que ainda serve);
 - `nada`: só para lista de links, campo de controle ou trecho que os itens já dizem por inteiro.
 

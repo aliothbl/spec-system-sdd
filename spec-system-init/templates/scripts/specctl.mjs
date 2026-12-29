@@ -59,6 +59,14 @@ const oneLine = (text, max = 160) => {
   const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 };
+/** Duas versões de uma linha do contrato: a chave e a parte em que diferem, com um pouco do que vem antes. Cortadas pelo começo, poderiam parecer iguais. */
+function whereTheyDiffer(before, after, max) {
+  const [a, b] = [before, after].map((text) => text.replace(/\s+/g, ' ').trim());
+  let at = 0;
+  while (at < a.length && a[at] === b[at]) at++;
+  const from = at < max / 2 ? 0 : a.lastIndexOf(' ', at - 40) + 1;
+  return [a, b].map((text) => oneLine(from ? `${text.slice(0, text.indexOf(': ') + 2)}…${text.slice(from)}` : text, max));
+}
 const splitList = (text) => (text ?? '').split(',').map((item) => item.replace(/`/g, '').trim()).filter(Boolean);
 
 function now(date = new Date()) {
@@ -2560,7 +2568,7 @@ function acceptContract(spec, areas, flags = {}) {
   const change = sealChanges(spec);
   const result = sealContract(spec, areas, { reason: typeof flags.reason === 'string' ? flags.reason : undefined, approval });
   writeJournal(spec, [
-    ...(change?.changed ?? []).map(({ before, after }) => ({ kind: 'contrato', text: `mudou "${oneLine(before, 300)}" para "${oneLine(after, 300)}". Motivo: ${flags.reason}` })),
+    ...(change?.changed ?? []).map(({ before, after }) => ({ kind: 'contrato', text: `mudou "${whereTheyDiffer(before, after, 300).join('" para "')}". Motivo: ${flags.reason}` })),
     ...(change?.added ?? []).map((item) => ({ kind: 'contrato', text: `entrou "${oneLine(contractText(item), 300)}"${typeof flags.reason === 'string' ? `. Motivo: ${flags.reason}` : ''}` })),
     ...(approval ? [{ kind: 'contrato', text: `aprovado pelo usuário: "${approval.citacao}"${approval.conferida ? '' : ' (citação não conferida)'}` }] : []),
   ]);
@@ -3213,7 +3221,7 @@ commands.close = async (rest, flags) => {
     'conte ao usuário:',
     `- o que passou a valer (${plural(status.length, 'linha', 'linhas')} do contrato, todas com prova)`,
     ...assumed.map((item) => `- decidido sem ele, ${item.key}: ${settled(item.text)}`),
-    ...emendas.filter(({ antes }) => antes).map((item) => `- mudou no meio, ${item.chave}: era "${oneLine(item.antes, 160)}", ficou "${oneLine(item.depois, 160)}" (${item.motivo})`),
+    ...emendas.filter(({ antes }) => antes).map((item) => `- mudou no meio, ${item.chave}: era "${whereTheyDiffer(item.antes, item.depois, 160).join('", ficou "')}" (${item.motivo})`),
     ...reducoes.map((item) => `- ${item.desistiu ? 'saiu de vez' : 'ficou para depois'}, a pedido dele: ${item.chave}`),
     ...explain.map((text) => `- exceção aceita: ${text}`),
     ...unsteady.map((name) => `- teste instável do projeto, que vale consertar à parte: ${name}`),
@@ -3279,6 +3287,8 @@ commands.save = async (rest, flags) => {
   return 0;
 };
 
+/** Uma linha sobre a demanda: o título e, depois de dois-pontos, o começo do texto. */
+const demandSummary = (text) => oneLine(text.replace(FUTURE_FIELDS, '').replace(/^#+\s*(.+?)\s*$/gm, (_, title) => (/[.:!?]$/.test(title) ? title : `${title}:`)).trim().replace(/:$/, ''), 110);
 const futureNames = () => (exists('docs/future') ? fs.readdirSync(at('docs/future')).filter((name) => name.endsWith('.md')).map((name) => name.slice(0, -3)).sort() : []);
 
 /** Demandas guardadas, com o que falta para cada uma poder começar. */
@@ -3291,7 +3301,7 @@ function futureList() {
   const list = free.map((name) => {
     const text = read(`docs/future/${name}.md`);
     const depends = dependencies(text).filter((other) => names.includes(other) || open.some((id) => id === other || shortId(id) === other || bornFrom(id, other)));
-    return { name, depends, order: Number(/^\*\*Ordem:\*\*\s*(\d+)/m.exec(text)?.[1] ?? Infinity), summary: oneLine(text.replace(FUTURE_FIELDS, '').replace(/^#+\s*/gm, ''), 110) };
+    return { name, depends, order: Number(/^\*\*Ordem:\*\*\s*(\d+)/m.exec(text)?.[1] ?? Infinity), summary: demandSummary(text) };
   });
   return list.sort((a, b) => a.depends.length - b.depends.length || a.order - b.order || a.name.localeCompare(b.name));
 }
@@ -3347,7 +3357,7 @@ function programName(flags) {
 function programs(moved = {}) {
   const waiting = futureNames().map((name) => {
     const text = read(`docs/future/${name}.md`);
-    return { name, phase: 'future', head: (text.match(FUTURE_FIELDS) ?? []).join(''), summary: oneLine(text.replace(FUTURE_FIELDS, '').replace(/^#+\s*/gm, ''), 110) };
+    return { name, phase: 'future', head: (text.match(FUTURE_FIELDS) ?? []).join(''), summary: demandSummary(text) };
   });
   const specs = (phase) => specDirs(phase).map((id) => {
     const head = headOf(read(`docs/${phase}/${id}/main.md`));

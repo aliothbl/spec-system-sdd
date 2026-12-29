@@ -101,6 +101,18 @@ describe('nada passa calado', { concurrency: 5 }, () => {
     has(p.read('docs/features/pedidos.md'), /no máximo 10 tentativas \(SPEC-/);
   });
 
+  caso('linha comprida trocada no fim: a mensagem e o journal mostram a parte que mudou', async (p) => {
+    const line = (limit) => `nova pedidos/tentativas: ${'cada pedido tem o seu contador, separado por loja e por canal de venda, '.repeat(6)}e no máximo ${limit} tentativas`;
+    await p.spec(undefined, `${line(3)}\n`);
+    assert.equal((await p.sdd(['contract', '--reason', '3 era pouco', '-'], `${line(10)}\n`)).code, 0);
+    p.prove('pedidos/tentativas');
+    const { code, out } = await p.sdd(['close']);
+    assert.equal(code, 0, out);
+    has(out, /era "nova pedidos\/tentativas: ….*no máximo 3 tentativas", ficou "nova pedidos\/tentativas: ….*no máximo 10 tentativas"/);
+    const [id] = p.list('docs/archive').filter((name) => /tentativas|spec/i.test(name)).slice(-1);
+    has(p.read(`docs/archive/${id}/journal.md`), /mudou "nova pedidos\/tentativas: ….*no máximo 3 tentativas" para "nova pedidos\/tentativas: ….*no máximo 10 tentativas"/);
+  });
+
   caso('requisito numerado do pedido que ninguém cobriu aparece no contrato e segura o fechamento', async (p) => {
     p.write('prd.md', 'RF-1 mínimo de um item\nRF-2 cupom\nRF3 brinde\nRNF-1 rápido\n');
     await p.git('add', '-A');

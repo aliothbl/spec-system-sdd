@@ -79,11 +79,19 @@ export function openProject(root) {
     }
     return found;
   };
-  const specs = new Map();
-  for (const phase of ['archive', 'discard']) for (const { name } of list(`docs/${phase}`)) if (SPEC.test(name) && !specs.has(SPEC.exec(name)[0])) specs.set(SPEC.exec(name)[0], `docs/${phase}/${name}`);
-  /** A casa de um trecho: pelo nome inteiro da SPEC ou, na falta dele, pela data e hora. */
-  const homeOf = (home) => ['archive', 'discard'].map((phase) => `docs/${phase}/${home}`).find((dir) => SPEC.test(home) && exists(`${dir}/main.md`)) ?? specs.get(SPEC.exec(home)?.[0]);
-  return { root, at, exists, read, git, list, walk, write, commit, filesAt, readAt, specs, homeOf };
+  /** As pastas das SPECs encerradas. Várias podem ter nascido no mesmo minuto, com a mesma data e hora no nome. */
+  const specs = ['archive', 'discard'].flatMap((phase) => list(`docs/${phase}`).filter(({ name }) => SPEC.test(name)).map(({ name }) => `docs/${phase}/${name}`));
+  /** A pasta de uma SPEC citada: pelo nome inteiro ou, se só ela tem aquela data e hora, pelo id curto. */
+  const specDir = (id) => {
+    if (!id) return undefined;
+    const exact = specs.find((dir) => dir.endsWith(`/${id}`));
+    if (exact || SPEC.exec(id)?.[0] !== id) return exact;
+    const same = specs.filter((dir) => dir.includes(`/${id}`));
+    return same.length === 1 ? same[0] : undefined;
+  };
+  /** A casa de um trecho. Nome errado não atrapalha se só uma SPEC tem aquela data e hora. */
+  const homeOf = (home) => specDir(home) ?? specDir(SPEC.exec(home)?.[0]);
+  return { root, at, exists, read, git, list, walk, write, commit, filesAt, readAt, specs, specDir, homeOf };
 }
 
 /** docs/features/x/main.md (v2 e v3) e docs/features/x.md são a mesma área x. */
@@ -315,6 +323,7 @@ export function prepare(root, options = {}) {
 // ───────────────────────────────────────────── conferência
 
 const LINK = /\]\((?!https?:|mailto:|#|\/)([^)\s#]+)(#[^)\s]*)?\)/g;
+const LOST_SPEC = 'não está no arquivo, ou outra SPEC tem a mesma data e hora: use o nome inteiro da pasta';
 const NOTES = [['decisions', 'decisão'], ['traps', 'armadilha'], ['rejected', 'rejeitado']];
 
 export function checkArea(project, work, area) {
@@ -351,14 +360,14 @@ export function checkArea(project, work, area) {
       if (rule.length < 30) errors.push(`${name}/${slug}: curta demais para dizer algo`);
       if (rule.length > 650) warnings.push(`${name}/${slug}: ${rule.length} caracteres; é mais de uma regra?`);
       if (!spec) warnings.push(`${name}/${slug}: sem a SPEC de origem no fim`);
-      else if (!project.specs.has(spec)) errors.push(`${name}/${slug}: ${spec} não está no arquivo`);
+      else if (!project.specDir(spec)) errors.push(`${name}/${slug}: ${spec} ${LOST_SPEC}`);
     }
     for (const [kind, label] of NOTES) {
       for (const line of parsed[kind]) {
         const match = ITEM.exec(line);
         if (!match) errors.push(`${name}: ${label} fora do formato: ${line.slice(0, 90)}`);
         else if (seen.has(match[1])) errors.push(`${name}: chave repetida: ${match[1]}`);
-        else if (match[3] && !project.specs.has(match[3])) errors.push(`${name}/${match[1]}: ${match[3]} não está no arquivo`);
+        else if (match[3] && !project.specDir(match[3])) errors.push(`${name}/${match[1]}: ${match[3]} ${LOST_SPEC}`);
         if (match) items.add(match[1]) && seen.add(match[1]);
       }
     }
@@ -384,7 +393,7 @@ export function checkArea(project, work, area) {
     if (!passages.includes(id)) errors.push(`destinos: ${id} não está na lista de trechos`);
     const listed = keys === '-' || !keys ? [] : keys.split(',').map((key) => key.trim().split('/').at(-1));
     for (const key of listed) if (!items.has(key)) errors.push(`destinos: ${id} aponta ${key}, que não está na área`);
-    if (!['guia', 'nada'].includes(home) && !project.homeOf(home)) errors.push(`destinos: ${id}: "${home}" não é SPEC arquivada, guia nem nada`);
+    if (!['guia', 'nada'].includes(home) && !project.homeOf(home)) errors.push(`destinos: ${id}: "${home}" ${SPEC.test(home) ? LOST_SPEC : 'não é SPEC arquivada, guia nem nada'}`);
     if (!listed.length && home === 'nada') warnings.push(`destinos: ${id} não vai a lugar nenhum; só vale para lista de links ou campo de controle`);
   }
   return { errors, warnings, rules: rules.size, proven: proven.size, passages: passages.length };
@@ -558,7 +567,9 @@ export function citeRules(files, wanted, owns) {
     }
     for (const { top, missing } of places.sort((a, b) => b.top - a.top)) {
       const indent = /^\s*/.exec(lines[top])[0];
-      lines.splice(top, 0, ...missing.map((key) => `${indent}${commentOf(file)} ${key}`));
+      // Colado no fim do teste de cima, o comentário pareceria dele, e o formatador de algumas linguagens (gofmt) recusa.
+      const glued = top > 0 && /[)\]}][;,]?\s*$/.test(lines[top - 1]);
+      lines.splice(top, 0, ...(glued ? [''] : []), ...missing.map((key) => `${indent}${commentOf(file)} ${key}`));
       added += missing.length;
     }
     const result = lines.join('\n');
@@ -655,13 +666,18 @@ export function assemble(root, { dry = false } = {}) {
 
   const contracts = new Map();
   const everything = new Map([...project.walk('docs/features').filter((file) => isArea(file) && !removals.has(file)).map((file) => [areaOf(file), parseArea(areaOf(file), text(file))]), ...parsed]);
-  for (const [name, { rules }] of everything) for (const [slug, { text: rule, spec }] of rules) if (project.specs.get(spec)?.startsWith('docs/archive/')) contracts.set(spec, [...(contracts.get(spec) ?? []), `- [x] nova ${name}/${slug}: ${rule}`]);
+  for (const [name, { rules }] of everything) {
+    for (const [slug, { text: rule, spec }] of rules) {
+      const dir = project.specDir(spec);
+      if (dir?.startsWith('docs/archive/')) contracts.set(dir, [...(contracts.get(dir) ?? []), `- [x] nova ${name}/${slug}: ${rule}`]);
+    }
+  }
   let contracted = 0;
-  for (const [spec, dir] of project.specs) {
+  for (const dir of project.specs) {
     const file = `${dir}/main.md`;
     if (!project.exists(file)) continue;
-    const next = withContract(text(file), contracts.get(spec) ?? []);
-    if (contracts.has(spec)) contracted++;
+    const next = withContract(text(file), contracts.get(dir) ?? []);
+    if (contracts.has(dir)) contracted++;
     if (next !== text(file)) writes.set(file, next);
   }
 

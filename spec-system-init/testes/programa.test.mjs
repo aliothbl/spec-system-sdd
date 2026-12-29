@@ -110,6 +110,13 @@ describe('programa: várias SPECs com um objetivo só', { concurrency: 5 }, () =
     lacks((await p.sdd(['links', id])).out, 'lista refeita');
   });
 
+  caso('o resumo separa o título do texto, no programa e no status', async (p) => {
+    assert.equal((await p.sdd(['save', 'api', '--program', 'cobranca', '-'], '# API nova\n\nCobra por dia.\n\n## Fora\n\nBoleto.')).code, 0);
+    assert.equal((await p.sdd(['save', 'tela', '--program', 'cobranca', '-'], '# Tela pronta?\n')).code, 0);
+    has(p.read(FILE), '- [ ] api\n  API nova: Cobra por dia. Fora: Boleto.\n', '- [ ] tela\n  Tela pronta?\n');
+    has((await p.sdd(['status'])).out, '- api: API nova: Cobra por dia.');
+  });
+
   caso('dependência em círculo e nome de programa vazio não travam nem gravam lixo', async (p) => {
     await guarda(p, 'a-um', '--depends', 'b-dois');
     await guarda(p, 'b-dois', '--depends', 'a-um');

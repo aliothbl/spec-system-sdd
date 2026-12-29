@@ -337,6 +337,10 @@ export const programText = (text, known = () => true) => normalize(text).split('
 /** O roadmap tem algo além da ordem das SPECs: um motivo, um prazo, um item sem SPEC? */
 export const roadmapSaysMore = (text) => withoutComments(normalize(text)).split('\n').some((line) => line.trim() && !/^(?:#|>|---|\s*(?:\d+[.)]|[-*])\s*SPEC-\d{8}-\d{4}[\w-]*\s*$)/.test(line));
 
+/** O roadmap sem os parágrafos que só explicavam o processo antigo. Lista fica: um item dela pode ser trabalho que ninguém mais anotou. */
+export const roadmapText = (text) => withoutComments(normalize(text)).split(/\n{2,}/)
+  .filter((part) => /^\s*(?:[-*]|\d+[.)])\s/m.test(part) || !/^>?\s*Priorização humana d(?:e|as) SPECs|\bspecctl\b|\bPROGRAMS\.md\b/.test(part)).join('\n\n');
+
 /** Mapa região → área da v4, e os fluxos que cruzam regiões. */
 export function readArchitecture(text) {
   const map = [];
@@ -376,6 +380,19 @@ export function cleanEntry(text) {
 /** Campos do cabeçalho de uma SPEC que eram só controle do processo antigo. */
 const SPEC_CONTROL = ['Ativada', 'Bloqueia', 'Branch', 'Commit final', 'Concluída', 'Criada', 'Criada em', 'Depende de', 'Keywords', 'Owner', 'Pausada em', 'Porte', 'Resumo', 'Status', 'Workspace'];
 
+/** O carimbo que a versão antiga punha no critério cumprido: data, commit e prova. */
+const STAMP = /\s*(?:\|\s*)?(?:\[x\]\s*)?\((\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?)(?:, commit (`?[0-9a-f]{7,40}`?))?(?:, evidence: (.+))?\)\s*$/i;
+/** Linha de uma SPEC antiga: o item aberto perde a caixinha, e o cumprido diz que foi, quando e com que prova. */
+function plainItem(line) {
+  const [, indent, box, rest] = /^(\s*)- \[([ xX])\] (.*)$/.exec(line) ?? [null, '', null, line];
+  const stamp = box && box !== ' ' ? STAMP.exec(rest) : null;
+  const text = (stamp ? rest.slice(0, stamp.index) : rest).replace(/\s*\|\s*(?:verify|evidence):\s*(.*)$/, (_, how) => (/^`?<|^`{0,2}$/.test(how.trim()) ? '' : ` (como se conferia: ${how.trim()})`));
+  if (!box) return text;
+  if (box === ' ') return `${indent}- ${text}`;
+  const [, day, commit, proof] = stamp ?? [];
+  return `${indent}- Cumprido${day ? ` em ${day}` : ''}${commit ? `, commit ${commit}` : ''}: ${text}${proof ? `${/[.!?]$/.test(text) ? '' : '.'} Prova: ${proof}` : ''}`;
+}
+
 /** SPEC planejada vira um pedido guardado: o conteúdo, sem os campos de controle da versão antiga. */
 export function futureText({ main, id = null, extras = [], depends = [], built = [], order = null, program = null, notes = '', open = false, kept = false }) {
   const sections = splitSections(withoutComments(normalize(main)));
@@ -388,6 +405,10 @@ export function futureText({ main, id = null, extras = [], depends = [], built =
   // "draft (despriorizada)" e "draft — criada porque..." dizem algo; a palavra do processo e o "parked em future/", não.
   const why = field('Status').replace(/^[\w-]+/, '').replace(/\(?parked (?:em|in) `?future\/?`?\)?/i, '').replace(/^[\s.:;,—–-]+/, '').replace(/^\(([^()]*)\)$/, '$1').trim();
   if (why) own.unshift(`**Situação:** ${why}`);
+  // Das palavras-chave ficam as que dizem algo além do nome da SPEC, do programa e das áreas: é por elas que a busca acha a demanda.
+  const said = [...splitItems(field('Features') || field('Features tocadas')).map(bare), program, slugify(id?.slice(19) ?? '', 8)];
+  const words = splitItems(field('Keywords')).map(bare).filter((word) => word.length > 2 && !said.includes(word) && !said.includes(slugify(word, 8)));
+  if (words.length) own.push(`**Palavras-chave:** ${words.join(', ')}`);
   if (built.length) own.push(`**Depende de SPEC já encerrada:** ${built.map((id) => `docs/archive/${id}`).join(', ')}`);
   const prose = sections[0].lines.filter((line) => !/^(?:# |-{3,}\s*$|\*\*[^*]+(?::\*\*|\*\*:))/.test(line)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
   const empty = /^(?:[-*]\s*)?(?:—|item(?: \d+| excluído \d+)?|<[^>]*>|\*\*(?:DENTRO|FORA):\*\*|)$/;
@@ -395,7 +416,7 @@ export function futureText({ main, id = null, extras = [], depends = [], built =
   for (const { title: name, lines } of sections.slice(1)) {
     const body = lines
       .filter((line) => !/^- \[.\].*(?:Features tocadas|`(?:state|memory|journal|digest)\.md`)/.test(line))
-      .map((line) => line.replace(/\s*\|\s*(?:verify|evidence):\s*(.*)$/, (_, how) => (/^`?<|^`{0,2}$/.test(how.trim()) ? '' : ` (como se conferia: ${how.trim()})`)).replace(/^- \[ \] /, '- '));
+      .map(plainItem);
     if (body.every((line) => empty.test(line.trim()))) continue;
     parts.push(`## ${name}`, '', body.join('\n').trim(), '');
   }
@@ -420,12 +441,14 @@ export function futureText({ main, id = null, extras = [], depends = [], built =
 
 /** O journal da v4 já conta alguma coisa, ou é só o modelo que veio com a SPEC? */
 const hasHistory = (journal) => /^(?:## |- )\d{4}-\d{2}-\d{2}\b/m.test(withoutComments(journal));
+/** O que vai inteiro para a pasta da demanda: o journal com história e as provas. Texto solto (PRD, desenho) entra na própria demanda. */
+const goesAlong = (name, text) => (name === 'journal.md' ? hasHistory(text()) : !/(?:^|\/)\.gitkeep$|^[^/]+\.md$/.test(name));
 
-/** Itens que o usuário aceitou deixar incompletos, com a citação dele. */
-function readAccepted(origin, main) {
+/** Critérios que o usuário aceitou deixar incompletos, com a frase dele e, se o critério foi levado para outra SPEC, qual. */
+function readAccepted(id, main) {
   return normalize(main).split('\n').flatMap((line) => {
-    const match = /^- \[ \]\s*(.+?)\s*\[aceito-incompleto:?\s*([^\]]+)\]/i.exec(line);
-    return match ? [`- ${match[1].replace(/\s*\|\s*verify:.*$/, '')} (${origin}): ${match[2].trim()}`] : [];
+    const [, said, quote] = /^- \[ \]\s*(.+?)\s*\[aceito-incompleto:?\s*([^\]]+)\]/i.exec(line) ?? [];
+    return said ? [{ id, text: said.replace(/\s*(?:\|\s*(?:verify|evidence):|→\s*`?SPEC-\d).*$/, ''), quote: quote.trim(), to: /→\s*`?(SPEC-\d{8}-\d{4}[\w-]*)/.exec(said)?.[1] ?? null }] : [];
   });
 }
 
@@ -461,6 +484,14 @@ export function researchNotes({ memory = '', journal = '', state = '' }) {
 }
 
 // ───────────────────────────────────────────── o plano inteiro
+
+const OLD_PATH = /docs\/(?:future|active)\/(SPEC-\d{8}-\d{4}[\w-]*)(?:\/(?:main|state|memory|journal|digest)\.md|\/)?/g;
+/** Id de SPEC no meio de uma frase. Bloco de código, título, link e trecho de código casam antes, para ficarem como estão. */
+const CITED = /^ *(```|~~~)[\s\S]*?^ *\1|^#{1,6} .*$|^(?:> )?Id na versão antiga:.*$|!?\[(?:[^[\]]|\[[^\]]*\])*\]\([^)\s]*\)|`[^`\n]+`|(?<![\w/.@-])SPEC-\d{8}-\d{4}[\w-]*(?![\w/-]|\.\w)/gm;
+/** Documento que continua valendo. No arquivo, nas provas e no journal, que contam o que já aconteceu, a SPEC fica com o id da época. */
+const isLiving = (file) => /^(?:docs\/.+|CLAUDE|AGENTS)\.md$/.test(file) && !/^docs\/(?:archive|discard|claims)\/|^docs\/future\/[^/]+\/|\/evidence\//.test(file);
+/** O que só o processo antigo dizia. Num documento vivo, manda procurar o que não existe mais. */
+const OLD_TERMS = /\bR\.\d+(?:\.\d+)?\b|\bLOG\b|\bTIER-\d\b|\bverify:|\b(?:este|esse|como|em|status) draft\b|\[aceito-incompleto\b|\bativar (?:es[st]a|a) SPEC\b|\bdocs\/(?:RULES|ROADMAP|DEFERRED|PROGRAMS|CONSTITUTION|TAXONOMY|ARCHIVE-INDEX)\.md\b|\b(?:state|memory|digest)\.md\b/g;
 
 const OLD_RULES = ['ci', 'context', 'formats', 'formats-pipeline', 'interop', 'lifecycle', 'programs', 'retrieval', 'team', 'verification'];
 const OLD_FILES = ['docs/RULES.md', 'docs/CONSTITUTION.md', 'docs/TAXONOMY.md', 'docs/ARCHIVE-INDEX.md', 'docs/PROGRAMS.md', 'docs/DEFERRED.md', 'docs/ROADMAP.md', 'scripts/audit-docs.sh', 'scripts/generate-index.sh', 'scripts/lint-docs.sh'];
@@ -601,7 +632,7 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   const flows = architecture.flows.filter((flow) => !oldFlows.has(flow));
   if (principles.length || flows.length) {
     const file = `docs/features/${PROJECT_AREA}.md`;
-    const base = (writes.get(file) ?? read(file)) || `# Feature: ${PROJECT_AREA}\n\n**Keywords:** ${PROJECT_AREA}\n**Arquivos principais:**\n**Resumo:** O que vale no projeto inteiro.\n\n## Regras vigentes\n\n## Decisões arquiteturais ativas\n`;
+    const base = (writes.get(file) ?? read(file)) || `# Feature: ${PROJECT_AREA}\n\n**Keywords:** ${PROJECT_AREA}, princípio, regra geral\n**Arquivos principais:**\n**Resumo:** O que vale no projeto inteiro.\n\n## Regras vigentes\n\n## Decisões arquiteturais ativas\n`;
     const sections = splitSections(base);
     const used = new Set([...base.matchAll(/^- \*\*([a-z0-9-]+)\*\*/gm)].map(([, slug]) => slug));
     const add = (pattern, title, lines) => {
@@ -635,10 +666,9 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
     const demand = `docs/future/${slugOf.get(id)}`;
     for (const place of [dir, ...['main', 'state', 'memory', 'digest'].map((name) => `${dir}/${name}.md`)]) moved.set(place, `${demand}.md`);
     moved.set(`${dir}/journal.md`, `${demand}.md`);
-    // O journal com história e as provas vão para a pasta da demanda. Texto solto na pasta da SPEC (PRD, desenho) entra na própria demanda.
     for (const file of walk(dir)) {
       const name = file.slice(dir.length + 1);
-      if (name === 'journal.md' ? !hasHistory(read(file)) : /(?:^|\/)\.gitkeep$/.test(name) || /^[^/]+\.md$/.test(name)) continue;
+      if (!goesAlong(name, () => read(file))) continue;
       moves.push([file, `${demand}/${name}`]);
       moved.set(file, `${demand}/${name}`);
       for (let folder = path.posix.dirname(name); folder !== '.'; folder = path.posix.dirname(folder)) moved.set(`${dir}/${folder}`, `${demand}/${folder}`);
@@ -651,6 +681,20 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
     if (known.includes(cited)) return cited;
     const near = known.filter((id) => SPEC.exec(id)[0] === SPEC.exec(cited)[0]);
     return near.length === 1 ? near[0] : null;
+  };
+  const nameDemands = (text, file) => text.replace(CITED, (whole, fence, offset) => {
+    const cited = /^`?(SPEC-\d{8}-\d{4}[\w-]*)`?$/.exec(whole)?.[1];
+    const id = cited && specOf(cited);
+    if (!id || !slugOf.has(id)) return whole;
+    // "(SPEC-…)" no fim de uma regra é a origem dela, num formato que o specctl lê.
+    if (/^- \*\*.*\($/.test(text.slice(text.lastIndexOf('\n', offset - 1) + 1, offset)) && /^\)(?:\n|$)/.test(text.slice(offset + whole.length))) return whole;
+    const place = `docs/future/${slugOf.get(id)}.md`;
+    return place === file ? slugOf.get(id) : `[${slugOf.get(id)}](${path.posix.relative(path.posix.dirname(file), place)})`;
+  });
+  /** Quem apontava para a pasta de uma SPEC planejada, ou a citava pelo id, passa a apontar para a demanda. */
+  const settle = (text, from, file) => {
+    const linked = rebase(text, from, file, moved, exists).replace(OLD_PATH, (whole, cited) => (slugOf.has(specOf(cited)) ? `docs/future/${slugOf.get(specOf(cited))}.md` : whole));
+    return isLiving(file) ? nameDemands(linked, file) : linked;
   };
   const depends = new Map();
   const elsewhere = new Map();
@@ -685,19 +729,22 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
     programs.push(place);
   }
   if (programs.length) notes.push(`programas mantidos, com a lista agora feita pelo specctl: ${programs.join(', ')}`);
-  if (roadmapSaysMore(read('docs/ROADMAP.md'))) {
+  const roadmap = roadmapText(read('docs/ROADMAP.md'));
+  if (roadmapSaysMore(roadmap)) {
     const place = exists('docs/guides/roadmap.md') ? 'docs/guides/roadmap-v4.md' : 'docs/guides/roadmap.md';
     moved.set('docs/ROADMAP.md', place);
     // Link para arquivo que sai nesta migração não abre mais nada: fica só o texto dele.
-    const text = rebase(read('docs/ROADMAP.md'), 'docs/ROADMAP.md', place, moved, exists).replace(/\[([^\]]+)\]\(([^)#\s]+)[^)]*\)/g, (whole, label, href) => (OLD_FILES.includes(path.posix.join('docs/guides', href)) ? label : whole));
-    writes.set(place, `${text.trimEnd()}\n\n> Da versão antiga. A ordem e as dependências que valem agora estão em docs/programs e em cada demanda de docs/future.\n`);
-    notes.push(`o que docs/ROADMAP.md dizia além da ordem foi para ${place}. O que ainda manda em alguma demanda, leve para ela em docs/future`);
+    const text = rebase(roadmap, 'docs/ROADMAP.md', place, moved, exists).replace(/\[([^\]]+)\]\(([^)#\s]+)[^)]*\)/g, (whole, label, href) => (OLD_FILES.includes(path.posix.join('docs/guides', href)) ? label : whole));
+    writes.set(place, `${text.trimEnd()}\n\n> Da versão antiga. A ordem e as dependências que valem agora estão em docs/programs e em cada demanda de docs/future. Leve o que ainda vale para a demanda ou a área, e apague este arquivo.\n`);
+    notes.push(`o que docs/ROADMAP.md dizia além da ordem foi para ${place}. É texto antigo, e parte pode estar vencida: leve o que ainda vale para a demanda ou a área, e apague o arquivo`);
   }
-  /** A demanda guardada mudou aqui e na branch antiga: junta as duas, a partir do texto que a migração tinha escrito. */
-  const reconcile = (place, stored, fresh) => {
+  /** A demanda guardada mudou aqui e na branch antiga: junta as duas. `old` é a SPEC de antes da migração, convertida agora; sem ela, vale o texto que a migração escreveu. */
+  const reconcile = (place, stored, fresh, old) => {
     const first = git('log', '--diff-filter=A', '--format=%H', '--', place).stdout.trim().split('\n').pop();
-    const base = first ? normalize(git('show', `${first}:${place}`).stdout ?? '') : '';
-    if (base && base.trim() === stored.trim()) return fresh;
+    const written = first ? normalize(git('show', `${first}:${place}`).stdout ?? '') : '';
+    const base = old || written;
+    if (base && base.trim() === fresh.trim()) return stored;
+    if (written && written.trim() === stored.trim()) return fresh;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdd-demanda-'));
     try {
       const files = [stored, base, fresh].map((text, index) => {
@@ -717,30 +764,62 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   const order = withoutComments(read('docs/ROADMAP.md')).split('\n').map((line) => /^\s*(?:\d+[.)]|[-*])\s*(SPEC-\d{8}-\d{4}[\w-]*)/.exec(line)?.[1]).filter(Boolean).map(specOf);
   for (const id of future) {
     const dir = `docs/${open.includes(id) ? 'active' : 'future'}/${id}`;
-    const main = read(`${dir}/main.md`);
-    // A demanda que já estava aqui sabe a ordem e as dependências que vieram do programa; a branch antiga, não.
-    const stored = done ? read(`docs/future/${slugOf.get(id)}.md`) : '';
-    const storedField = (name) => new RegExp(`^(?:- )?\\*\\*${name}:\\*\\* (.+)$`, 'm').exec(stored)?.[1] ?? '';
-    const declared = /^\*\*Depende de(?::\*\*|\*\*:)(.*)$/m.exec(main)?.[1].match(new RegExp(SPEC_FULL, 'g')) ?? [];
-    const cited = unique([...(depends.get(id) ?? []), ...declared]);
-    const needs = unique(cited.map(specOf).filter(Boolean));
-    const lost = cited.filter((other) => !specOf(other));
-    if (lost.length) notes.push(`docs/future/${slugOf.get(id)}.md dependia de ${lost.join(', ')}, que não achei ou que mais de uma SPEC pode ser. Confira e complete o "Depende de"`);
-    const before = storedField('Depende de').split(',').map((item) => item.trim()).filter(Boolean);
-    const waits = unique([...needs.map((other) => slugOf.get(other)).filter(Boolean), ...before]);
-    const built = unique([...needs.filter((other) => archived.includes(other)), ...storedField('Depende de SPEC já encerrada').split(',').map((item) => item.trim().replace('docs/archive/', '')).filter(Boolean)]);
-    const extras = walk(dir).filter((file) => file.endsWith('.md') && !/\/(?:main|journal|state|memory|digest)\.md$/.test(file) && !moved.has(file)).map((file) => ({ name: file.slice(dir.length + 1), text: read(file) }));
-    const text = futureText({ main, id, extras, depends: waits, built, order: order.indexOf(id) + 1 || position.get(id) || Number(storedField('Ordem')) || null, kept: moves.some(([file]) => file.startsWith(`${dir}/`)), program: programOf.get(id) ?? (storedField('Programa') || null) ?? /^\*\*Programa(?::\*\*|\*\*:)\s*([a-z0-9][\w-]*)/m.exec(main)?.[1] ?? null, notes: researchNotes({ memory: read(`${dir}/memory.md`), journal: read(`${dir}/journal.md`), state: read(`${dir}/state.md`) }), open: open.includes(id) });
     const place = `docs/future/${slugOf.get(id)}.md`;
-    const fresh = rebase(elsewhere.has(id) ? `${text}\nEspera também, em outro repositório: ${elsewhere.get(id).join(', ')}.\n` : text, `${dir}/main.md`, place, moved, exists);
-    writes.set(place, stored ? reconcile(place, stored, fresh) : fresh);
+    // A demanda que já estava aqui sabe a ordem e as dependências que vieram do programa; a branch antiga, não.
+    const stored = done ? read(place) : '';
+    const storedField = (name) => new RegExp(`^(?:- )?\\*\\*${name}:\\*\\* (.+)$`, 'm').exec(stored)?.[1] ?? '';
+    /** A demanda que a pasta da SPEC vira. A pasta pode ser a de hoje ou a de um commit: `names` são os arquivos dela, e `get` os lê. */
+    const convert = ({ names, get, isOpen }, warn = () => {}) => {
+      const main = get('main.md');
+      const declared = /^\*\*Depende de(?::\*\*|\*\*:)(.*)$/m.exec(main)?.[1].match(new RegExp(SPEC_FULL, 'g')) ?? [];
+      const cited = unique([...(depends.get(id) ?? []), ...declared]);
+      const needs = unique(cited.map(specOf).filter(Boolean));
+      const lost = cited.filter((other) => !specOf(other));
+      if (lost.length) warn(`${place} dependia de ${lost.join(', ')}, que não achei ou que mais de uma SPEC pode ser. Confira e complete o "Depende de"`);
+      const before = storedField('Depende de').split(',').map((item) => item.trim()).filter(Boolean);
+      const waits = unique([...needs.map((other) => slugOf.get(other)).filter(Boolean), ...before]);
+      const built = unique([...needs.filter((other) => archived.includes(other)), ...storedField('Depende de SPEC já encerrada').split(',').map((item) => item.trim().replace('docs/archive/', '')).filter(Boolean)]);
+      const along = names.filter((name) => goesAlong(name, () => get(name)));
+      const extras = names.filter((name) => name.endsWith('.md') && !/(?:^|\/)(?:main|journal|state|memory|digest)\.md$/.test(name) && !along.includes(name)).map((name) => ({ name, text: get(name) }));
+      const text = futureText({ main, id, extras, depends: waits, built, order: order.indexOf(id) + 1 || position.get(id) || Number(storedField('Ordem')) || null, kept: along.length > 0, program: programOf.get(id) ?? (storedField('Programa') || null) ?? /^\*\*Programa(?::\*\*|\*\*:)\s*([a-z0-9][\w-]*)/m.exec(main)?.[1] ?? null, notes: researchNotes({ memory: get('memory.md'), journal: get('journal.md'), state: get('state.md') }), open: isOpen });
+      return settle(elsewhere.has(id) ? `${text}\nEspera também, em outro repositório: ${elsewhere.get(id).join(', ')}.\n` : text, `${dir}/main.md`, place);
+    };
+    const fresh = convert({ names: walk(dir).map((file) => file.slice(dir.length + 1)), get: (name) => read(`${dir}/${name}`), isOpen: open.includes(id) }, (note) => notes.push(note));
+    const asWas = () => {
+      const was = manifest.migrado_de ? git('ls-tree', '-r', '--name-only', manifest.migrado_de, `docs/future/${id}/`, `docs/active/${id}/`).stdout.split('\n').filter(Boolean) : [];
+      const home = was.find((file) => file.endsWith(`/${id}/main.md`))?.slice(0, -'main.md'.length);
+      return home ? convert({ names: was.filter((file) => file.startsWith(home)).map((file) => file.slice(home.length)), get: (name) => (was.includes(home + name) ? migrated(home + name) : ''), isOpen: home.startsWith('docs/active/') }) : '';
+    };
+    writes.set(place, stored ? reconcile(place, stored, fresh, asWas()) : fresh);
     removals.push(dir);
   }
   const seen = new Set(done && manifest.migrado_de ? git('ls-tree', '-d', '--name-only', manifest.migrado_de, 'docs/archive/').stdout.split('\n').map((dir) => path.posix.basename(dir)) : []);
-  const accepted = list('docs/archive').filter((item) => item.isDirectory() && SPEC_DIR.test(item.name) && !seen.has(item.name)).flatMap(({ name }) => readAccepted(origin(name), read(`docs/archive/${name}/main.md`)));
   const pending = 'docs/future/aceitos-incompletos.md';
-  if (accepted.length && exists(pending)) writes.set(pending, `${unique([...read(pending).trimEnd().split('\n'), ...accepted]).join('\n')}\n`);
-  else if (accepted.length) writes.set(pending, `Itens que o usuário aceitou deixar incompletos antes da v5. Confirme com ele quais ainda interessam antes de abrir uma SPEC.\n\n${accepted.join('\n')}\n`);
+  const archiveLink = (id) => `[${id}](../archive/${id}/main.md)`;
+  const carried = new Map();
+  const groups = new Map();
+  for (const item of archived.filter((id) => !seen.has(id)).flatMap((id) => readAccepted(id, read(`docs/archive/${id}/main.md`)))) {
+    // O que foi levado para outra SPEC está nela: aqui, seria pedido duas vezes.
+    const target = item.to && specOf(item.to);
+    if (target && target !== item.id) {
+      carried.set(target, (carried.get(target) ?? 0) + 1);
+      continue;
+    }
+    const text = item.to ? `${item.text} → ${item.to}` : item.text;
+    // O mesmo critério, aceito de novo em cada SPEC que o herdou, muda só no id que cita.
+    const same = text.replace(/SPEC(?:-\d{8}-\d{4}[\w-]*| de origem)/g, 'SPEC').toLowerCase();
+    groups.set(same, [...(groups.get(same) ?? []), { ...item, text }]);
+  }
+  const accepted = [...groups.values()].map((same) => (same.length === 1
+    ? `- ${same[0].text} (${archiveLink(same[0].id)}): ${same[0].quote}`
+    : `- ${same.at(-1).text} (aceito ${same.length} vezes): ${same.map(({ id, quote }) => `${archiveLink(id)}, ${quote}`).join('; ')}`));
+  if (accepted.length && exists(pending)) {
+    const before = read(pending).trimEnd();
+    writes.set(pending, `${[before, ...accepted.filter((line) => !before.includes(line))].join('\n')}\n`);
+  } else if (accepted.length) {
+    const gone = [...carried].map(([id, count]) => `${count} em ${slugOf.has(id) ? `[${slugOf.get(id)}](${slugOf.get(id)}.md)` : archiveLink(id)}`);
+    writes.set(pending, `# Critérios aceitos incompletos na versão antiga\n\nSPECs que o usuário aceitou fechar sem estes critérios, com a frase dele. Parte pode ter sido cumprida depois: confirme com ele quais ainda interessam antes de abrir uma SPEC.\n\n${gone.length ? `Os que foram levados para outra SPEC estão nela, e não aqui: ${gone.join(', ')}.\n\n` : ''}${accepted.join('\n')}\n`);
+  }
 
   for (const file of ['CLAUDE.md', 'AGENTS.md']) {
     if (!exists(file) || done) continue;
@@ -787,27 +866,42 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
 
   // Quem apontava para a pasta de uma SPEC planejada, ou para um arquivo que saiu, passa a apontar para onde o conteúdo está.
   {
-    const OLD_PATH = /docs\/(?:future|active)\/(SPEC-\d{8}-\d{4}[\w-]*)(?:\/(?:main|state|memory|journal|digest)\.md|\/)?/g;
-    const citing = git('grep', '-lE', '(future|active)/SPEC-[0-9]{8}-[0-9]{4}|\\]\\((\\.\\./)+SPEC-[0-9]{8}|\\]\\([^)]*(CONSTITUTION|TAXONOMY|ARCHITECTURE|DEFERRED)\\.md').stdout.split('\n').filter((file) => file && ![...removals].some((item) => file === item || file.startsWith(`${item}/`)));
-    const places = unique([...citing.filter((file) => file.endsWith('.md')), ...[...writes.keys()].filter((file) => file.endsWith('.md'))]);
+    const stays = (file) => file && !removals.some((item) => file === item || file.startsWith(`${item}/`));
+    const citing = git('grep', '-lE', '(future|active)/SPEC-[0-9]{8}-[0-9]{4}|\\]\\((\\.\\./)+SPEC-[0-9]{8}|\\]\\([^)]*(CONSTITUTION|TAXONOMY|ARCHITECTURE|DEFERRED)\\.md').stdout.split('\n').filter(stays);
+    // Numa branch antiga trazida depois, só o que ela trouxe: o resto do projeto já passou por aqui.
+    const naming = done ? [] : git('grep', '-lE', 'SPEC-[0-9]{8}-[0-9]{4}', '--', '*.md').stdout.split('\n').filter(stays);
+    const places = unique([...citing, ...naming.filter(isLiving), ...writes.keys()].filter((file) => file.endsWith('.md')));
     let fixed = 0;
     for (const file of places) {
       const before = writes.get(file) ?? read(file);
-      const after = rebase(before, file, file, moved, exists).replace(OLD_PATH, (whole, cited) => (future.includes(specOf(cited)) ? `docs/future/${slugOf.get(specOf(cited))}.md` : whole));
+      const after = settle(before, file, file);
       if (after === before) continue;
       writes.set(file, after);
       fixed++;
     }
-    if (fixed) notes.push(`${plural(fixed, 'arquivo apontava', 'arquivos apontavam')} para SPEC planejada ou documento que mudou de lugar: os links agora levam a docs/future/<nome>.md e à área que ficou com o conteúdo`);
+    if (fixed) notes.push(`${plural(fixed, 'arquivo citava', 'arquivos citavam')} SPEC planejada ou documento que mudou de lugar: os links agora levam a docs/future/<nome>.md e à área que ficou com o conteúdo`);
     for (const [from, to] of moves.filter(([file]) => file.endsWith('.md'))) {
       const text = read(from);
       const after = rebase(text, from, to, moved, exists);
       if (after !== text) writes.set(to, after);
     }
+    const apart = naming.filter((file) => !file.startsWith('docs/') && !isLiving(file) && !/^\.(?:claude|agents|codex|kiro)\/|(?:^|\/)evidence\//.test(file) && nameDemands(read(file), file) !== read(file));
+    if (apart.length) notes.push(`citam SPEC planejada pelo id antigo, fora de docs/, e ficaram como estavam: ${apart.join(', ')}. A busca ainda acha a demanda por ele, que está no fim dela`);
     // Prova guardada em docs é registro do que rodou: não se mexe nem se aponta.
     const code = done ? [] : citing.filter((file) => !file.endsWith('.md') && !file.startsWith('docs/'));
     if (code.length) notes.push(`o caminho antigo de SPEC planejada ainda aparece fora de documentação: ${code.join(', ')}. Acerte o que for lido por programa ou por pessoa; fixture de teste e histórico ficam`);
   }
+
+  const stale = [...writes].filter(([file]) => /^docs\/(?:future\/[^/]+|programs\/.+|guides\/roadmap[^/]*)\.md$/.test(file) || file === `docs/features/${PROJECT_AREA}.md`).flatMap(([file, text]) => {
+    const terms = new Map();
+    for (const [index, line] of text.split('\n').entries()) {
+      for (const term of [...(line.match(OLD_TERMS) ?? []), ...(OLD_COMMAND.exec(line) ?? [])]) terms.set(term, unique([...(terms.get(term) ?? []), index + 1]));
+    }
+    return terms.size ? [`${file}: ${[...terms].map(([term, lines]) => `"${term}" (${lines.length === 1 ? 'linha' : 'linhas'} ${lines.join(', ')})`).join(', ')}`] : [];
+  });
+  if (stale.length) notes.push(`texto do processo antigo em documento que continua valendo. Troque pelo que ele quer dizer hoje, ou tire: ${stale.join('; ')}`);
+  const keys = done ? [] : [...(writes.get(`docs/features/${PROJECT_AREA}.md`) ?? '').matchAll(/^- \*\*([a-z0-9-]+)\*\*/gm)].map(([, slug]) => slug);
+  if (!done && total.regras + total.decisões) notes.push(`as chaves saíram do começo de cada texto, e os testes vão citá-las. O reescrever.mjs as refaz; sem ele, troque antes do primeiro uso as que não dizem o assunto${keys.length ? `. Em docs/features/${PROJECT_AREA}.md: ${keys.join(', ')}` : ''}`);
 
   const old = manifest.commands ?? {};
   const commands = Object.fromEntries(Object.entries({ suite: old.test, tipos: old.typecheck, lint: old.lint }).filter(([, value]) => value));
