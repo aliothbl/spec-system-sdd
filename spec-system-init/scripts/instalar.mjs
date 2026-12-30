@@ -294,7 +294,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const args = process.argv.slice(2);
   const options = {};
   let root = '.';
-  const list = (value) => value.split(',').map((item) => item.trim()).filter(Boolean);
+  const list = (value) => value.split(/,(?![^{}]*\})/).map((item) => item.trim()).filter(Boolean);
   for (let index = 0; index < args.length; index++) {
     const name = args[index].replace(/^--/, '');
     if (!args[index].startsWith('--')) root = args[index];

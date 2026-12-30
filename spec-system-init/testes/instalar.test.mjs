@@ -131,6 +131,18 @@ describe('convivência com o que já existe', () => {
     }
   });
 
+  it('--provas e --lentas aceitam padrão com chaves', async () => {
+    const root = folder({ 'package.json': { scripts: { test: 'node --test' } } });
+    try {
+      const { code, out } = await run(process.execPath, [path.join(KIT, 'scripts/instalar.mjs'), root, '--provas', '**/*.test.{ts,tsx}, test/**', '--lentas', 'e2e/{a,b}/**', '--sem-ci']);
+      assert.equal(code, 0, out);
+      const { provas, provas_lentas } = JSON.parse(fs.readFileSync(path.join(root, 'docs/.spec-system.json'), 'utf8'));
+      assert.deepEqual([provas, provas_lentas], [['**/*.test.{ts,tsx}', 'test/**'], ['e2e/{a,b}/**']]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
   it('pasta sem git ganha um repositório; versão antiga do kit pede migração', async () => {
     const root = folder({ 'package.json': { name: 'novo', scripts: { test: 'node --test' } }, 'AGENTS.md': '# Agentes\n\nmeu\n' });
     const old = folder({ 'docs/.spec-system.json': { schema: 'sdd-4.0' } });

@@ -52,6 +52,18 @@ describe('teste', { concurrency: 5 }, () => {
     has((await p.sdd(['test'])).out, 'testes do que mudou (2 arquivos): ok, 2 testes', 'contrato: 2 de 2 com prova');
   });
 
+  caso('chave sem vírgula é parte do nome da pasta ({{projeto}}/), na área e nas provas', async (p) => {
+    p.patch('docs/features/pedidos.md', 'src/pedidos.js, test/pedidos.test.js', '{{projeto}}/pedidos.js');
+    p.setManifest({ provas: ['test/**', '{{projeto}}/*.test.js'] });
+    p.write('{{projeto}}/pedidos.js', 'export const LIMITE = 3;\n');
+    await p.git('add', '-A');
+    await p.git('commit', '-qm', 'modelo');
+    await p.spec(undefined, NOVA);
+    p.prove('pedidos/minimo-um-item', '{{projeto}}/minimo.test.js');
+    p.write('{{projeto}}/pedidos.js', 'export const LIMITE = 4;\n');
+    has((await p.sdd(['test'])).out, 'testes do que mudou (2 arquivos): ok, 2 testes', 'contrato: 1 de 1 com prova');
+  });
+
   caso('D7: a suíte completa não repete o que já passou no mesmo código', async (p) => {
     await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');

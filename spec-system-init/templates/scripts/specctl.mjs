@@ -169,9 +169,9 @@ function manifest() {
   };
 }
 
-/** "src/{a,b}.js" vira "src/a.js" e "src/b.js": o git não entende chaves num pathspec. */
+/** "src/{a,b}.js" vira "src/a.js" e "src/b.js": o git não entende chaves num pathspec. Sem vírgula dentro, a chave é do nome. */
 function openBraces(glob) {
-  const [group, options] = /\{([^{}]+)\}/.exec(glob) ?? [];
+  const [group, options] = /\{([^{}]*,[^{}]*)\}/.exec(glob) ?? [];
   return group ? options.split(',').flatMap((option) => openBraces(glob.replace(group, () => option.trim()))) : [glob];
 }
 /** Os padrões na forma que o git recebe. */
