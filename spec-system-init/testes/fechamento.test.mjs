@@ -33,6 +33,49 @@ describe('fechamento', { concurrency: 5 }, () => {
     assert.equal(await p.git('status', '--short'), '');
   });
 
+  caso('close --dry conta tudo o que falta, sem rodar, gravar nem fechar', async (p) => {
+    const mark = (name) => `node -e "require('fs').writeFileSync('.git/${name}.txt','')"`;
+    p.setManifest({ comandos: { suite: mark('suite'), arquivo: `${mark('parte')} {arquivos}` } });
+    await p.git('commit', '-qam', 'comandos');
+    const id = await p.spec(['Mínimo', '--size', 'M', '--areas', 'pedidos'], `${NOVA}${MANUAL}entrega pacote: o pacote sai | comando: \`${mark('pacote')}\`\n`);
+    p.write('src/minimo.js', 'export const minimo = 1;\n');
+    const ran = () => ['parte', 'suite', 'pacote'].filter((name) => p.has(`.git/${name}.txt`));
+    const dry = async (...more) => {
+      const photo = () => p.files().map((file) => [file, p.read(file)]);
+      const before = photo();
+      const result = await p.sdd(['close', '--dry', ...more]);
+      assert.deepEqual(photo(), before);
+      assert.deepEqual(ran(), []);
+      return result;
+    };
+    const missing = await dry();
+    assert.equal(missing.code, 1, missing.out);
+    has(missing.out, 'falta para fechar:', 'nenhum teste cita pedidos/minimo-um-item', 'tela: confira e registre', 'nada foi registrado para a próxima pessoa', 'a entrega pacote (`node -e', 'a suíte completa (`node -e', 'pronta para fechar: não');
+    lacks(missing.out, 'o comando ainda não passou');
+
+    p.prove('pedidos/minimo-um-item');
+    await p.sdd(['prove', 'tela', 'abri a tela e vi o total certo']);
+    const ready = await dry('--no-memory');
+    assert.equal(ready.code, 0, ready.out);
+    has(ready.out, 'pronta para fechar: sim, se o que falta rodar passar', 'nada foi rodado, gravado nem fechado');
+    lacks(ready.out, 'falta para fechar');
+    assert.deepEqual(p.list('docs/active'), [id]);
+    const { code, out } = await p.sdd(['close', '--no-memory']);
+    assert.equal(code, 0, out);
+    assert.deepEqual(ran(), ['parte', 'suite', 'pacote']);
+    assert.deepEqual(p.list('docs/active'), []);
+  });
+
+  caso('close --dry recusa o que teria de guardar e vê o contrato que encolheu', async (p) => {
+    const id = await p.spec(undefined, `${NOVA}nova pedidos/maximo-dez: no máximo 10 itens\n`);
+    const kept = await p.sdd(['close', '--dry', '-'], '- pedidos decisão sem-fila: nada de fila\n');
+    assert.equal(kept.code, 1);
+    has(kept.out, 'o --dry só confere e não guarda nada');
+    lacks(p.read(`docs/active/${id}/main.md`), 'sem-fila');
+    p.patch(`docs/active/${id}/main.md`, '- [ ] nova pedidos/maximo-dez: no máximo 10 itens\n', '');
+    has((await p.sdd(['close', '--dry'])).out, 'o contrato encolheu depois do lacre');
+  });
+
   caso('a linha da SPEC entra no mesmo rodapé da coautoria, que o git continua lendo', async (p) => {
     p.setManifest({ commit_rodape: ['Reviewed-by: Bia <bia@example.com>'] });
     await p.git('commit', '-qam', 'rodapé');

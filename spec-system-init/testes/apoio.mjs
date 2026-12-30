@@ -81,6 +81,8 @@ function handle(base, root, installed) {
     read: (file) => fs.readFileSync(path.join(root, file), 'utf8'),
     has: (file) => fs.existsSync(path.join(root, file)),
     list: (dir) => (fs.existsSync(path.join(root, dir)) ? fs.readdirSync(path.join(root, dir)) : []),
+    /** Todo arquivo do projeto, com o que o git guarda à parte só da SPEC. */
+    files: () => fs.readdirSync(root, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => path.relative(root, path.join(entry.parentPath, entry.name)).replace(/\\/g, '/')).filter((file) => !file.startsWith('.git/') || file.startsWith('.git/sdd')).sort(),
     patch(file, before, after) {
       const text = this.read(file);
       if (!text.includes(before)) throw new Error(`${file} não contém: ${before}`);

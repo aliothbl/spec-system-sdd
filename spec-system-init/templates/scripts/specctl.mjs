@@ -557,12 +557,12 @@ function sealChanges(spec) {
 }
 
 /** Lacra o contrato, ou atualiza o lacre com o que foi acrescentado. */
-function sealContract(spec, areas, { reason, approval } = {}) {
+function sealContract(spec, areas, { reason, approval, dry } = {}) {
   const changes = sealChanges(spec);
   const lines = spec.contract.map((item) => ({ key: item.key, text: contractText(item) }));
   const before = Object.fromEntries(spec.contract.filter((item) => ['muda', 'remove'].includes(item.action)).map((item) => [item.key, findRule(areas, item.key)?.text ?? null]));
   if (!changes) {
-    spec.save('lacre', { em: now(), aprovado: approval ?? null, linhas: lines, antes: before, emendas: [], reducoes: [] });
+    if (!dry) spec.save('lacre', { em: now(), aprovado: approval ?? null, linhas: lines, antes: before, emendas: [], reducoes: [] });
     return 'novo';
   }
   const { seal, removed, changed, added } = changes;
@@ -581,7 +581,7 @@ function sealContract(spec, areas, { reason, approval } = {}) {
       `Se é correção, registre o motivo; ele aparece no fechamento: ${TOOL} contract --reason "<por quê>"`,
     ].join('\n'));
   }
-  if (!changed.length && !added.length && !approval && !reason) return 'igual';
+  if (dry || (!changed.length && !added.length && !approval && !reason)) return 'igual';
   spec.save('lacre', {
     ...seal,
     aprovado: approval ?? seal.aprovado,
@@ -1102,11 +1102,17 @@ async function runChanged(spec, files, changed, { near = null } = {}) {
   return outcome;
 }
 
-/** Comandos citados em "entrega ... | comando:" que ainda não passaram neste código. */
+/** Entregas com comando que ainda não passou neste código. */
+function waitingDeliveries(spec, tree) {
+  const saved = spec.state('comandos', {});
+  return spec.contract.filter((item) => item.check?.kind === 'comando' && !(saved[item.key]?.ok && saved[item.key].arvore === tree && saved[item.key].comando === item.check.how));
+}
+
+/** Roda os comandos citados em "entrega ... | comando:" que ainda não passaram neste código. */
 async function runDeliveries(spec) {
   const tree = codeTree();
   const saved = spec.state('comandos', {});
-  const pending = spec.contract.filter((item) => item.check?.kind === 'comando' && !(saved[item.key]?.ok && saved[item.key].arvore === tree && saved[item.key].comando === item.check.how));
+  const pending = waitingDeliveries(spec, tree);
   if (pending.length === 0) return { ok: true, lines: [] };
   const commands = unique(pending.map((item) => item.check.how));
   const outcome = await runAll(commands.map((command, index) => ({ name: `entrega-${index + 1}`, command })));
@@ -3131,8 +3137,28 @@ function closingSection(spec, { status, evidence, explain, reason, plan, assumed
   return lines.join('\n');
 }
 
+/** O `close --dry`: conta o que falta sem rodar, gravar nem fechar. O que só se sabe rodando, ele diz que ainda vai rodar. */
+function previewClosing(spec, pending) {
+  const tree = codeTree();
+  const known = suiteCache()[suiteKey(tree)];
+  const ahead = [
+    ...waitingDeliveries(spec, tree).map((item) => `a entrega ${item.key} (\`${item.check.how}\`)`),
+    ...(known ? [] : ['os testes do que mudou']),
+    ...(spec.state('desafio') ? [] : ['as quebras de propósito']),
+    ...(known ? [] : [`a suíte completa (\`${manifest().comandos.suite}\`)`]),
+  ];
+  say(
+    ...(pending.length ? ['falta para fechar:', ...pending.map((text) => `  - ${text}`)] : []),
+    ...(known ? [`suíte completa: já passou neste mesmo código às ${known.em.slice(11)}`] : []),
+    ...(ahead.length ? [`o close ainda vai rodar: ${ahead.join(', ')}`] : []),
+    `pronta para fechar: ${pending.length ? 'não' : ahead.length ? 'sim, se o que falta rodar passar' : 'sim'}. Só conferi: nada foi rodado, gravado nem fechado`,
+  );
+  return pending.length ? 1 : 0;
+}
+
 commands.close = async (rest, flags) => {
   const input = hideSecrets(await readInput(rest.includes('-')));
+  if (flags.dry && (input || flags.message || flags.flaky)) fail(`o --dry só confere e não guarda nada: mande as linhas de memória, --message e --flaky no ${TOOL} close, sem ele`);
   let spec = activeSpec(flags);
   if (input) spec = mergeClosing(spec, input);
   if (typeof flags.message === 'string') spec.save('mensagem', hideSecrets(flags.message));
@@ -3150,12 +3176,12 @@ commands.close = async (rest, flags) => {
   if (onProtected()) code.push(`você está em ${currentBranch()}; a SPEC se fecha na branch dela (${spec.branch})`);
   const contract = contractProblems(spec, areas);
   code.push(...contract);
-  if (!contract.length) sealContract(spec, areas);
-  const deliveries = contract.length ? { ok: true, lines: [] } : await runDeliveries(spec);
+  if (!contract.length) sealContract(spec, areas, { dry: flags.dry });
+  const deliveries = contract.length || flags.dry ? { ok: true, lines: [] } : await runDeliveries(spec);
   if (!deliveries.ok) code.push(...deliveries.lines);
   const proofs = findProofs(areaNamesOf(areas, spec));
   const status = contractStatus(spec, areas, proofs);
-  if (!contract.length) code.push(...status.filter((item) => !item.ok).map((item) => `${item.key}: ${item.missing}`));
+  if (!contract.length) code.push(...status.filter((item) => !item.ok && !(flags.dry && item.check?.kind === 'comando')).map((item) => `${item.key}: ${item.missing}`));
   const { blocking, explain } = inspectDiff(spec, changed);
   code.push(...blocking);
   if (!contract.length) explain.push(...staleRules(spec, status, proofs));
@@ -3170,6 +3196,7 @@ commands.close = async (rest, flags) => {
   docs.push(...plan.problems, ...forgottenRequirements(spec).map((id) => `${id} está no pedido, e nenhuma linha o cita: cubra, ou diga em ## Fora por que não entra`));
   docs.push(...secretsInDocs([[`${spec.dir}/main.md`, read(`${spec.dir}/main.md`)], ...attachments(spec, spec.dir).files, ...[...plan.texts].map(([name, text]) => [areaFile(name), text])]));
   if (!isSmall(spec) && !spec.memory.length && !flags['no-memory']) docs.push('nada foi registrado para a próxima pessoa. Conte decisões, armadilhas e caminhos rejeitados (- area decisão: ...), ou confirme que não há com --no-memory');
+  if (flags.dry) return previewClosing(spec, [...code, ...docs]);
 
   // Uma tentativa conta tudo o que falta: primeiro os testes do que mudou, depois as quebras, e a suíte inteira só com o resto em ordem.
   const files = affectedTests({ spec, areas, proofs, changed });
@@ -3811,6 +3838,8 @@ const HELP = {
   ],
   close: () => [
     `${TOOL} close [--message "<commit>"] [--reason "<por quê>"] [--flaky "<por quê>"] [--no-memory] [--no-commit] - <<'FIM'`,
+    `${TOOL} close --dry     só confere: diz o que falta e o que ainda vai rodar, sem rodar teste, gravar nem fechar`,
+    '',
     '- area decisão nome-curto: o que foi escolhido e o que se perde com isso',
     '- area armadilha nome-curto: o que engana quem mexe aqui',
     '- area rejeitado nome-curto: caminho descartado e por quê',
@@ -3890,7 +3919,7 @@ const OLD_FLAGS = {
   porte: 'size', pedido: 'request', 'inclui-alteracoes': 'include-changes', motivo: 'reason', aprovado: 'approved', ler: 'read', tudo: 'all', 'de-novo': 'again', mensagem: 'message',
   instavel: 'flaky', 'sem-memoria': 'no-memory', 'sem-commit': 'no-commit', cita: 'quote', 'de-vez': 'drop', depende: 'depends', ordem: 'order', corrigir: 'fix', 'sem-links': 'no-links',
 };
-const SWITCHES = new Set(['all', 'again', 'include-changes', 'no-memory', 'no-commit', 'no-links', 'fix', 'ci']);
+const SWITCHES = new Set(['all', 'again', 'include-changes', 'no-memory', 'no-commit', 'no-links', 'dry', 'fix', 'ci']);
 
 export function parseArgs(argv) {
   const flags = {};
@@ -3911,7 +3940,7 @@ const FLAGS = {
   contract: ['reason', 'approved'],
   map: ['read'],
   test: ['all', 'again'],
-  close: ['reason', 'message', 'flaky', 'no-memory', 'no-commit'],
+  close: ['dry', 'reason', 'message', 'flaky', 'no-memory', 'no-commit'],
   postpone: ['quote', 'drop'],
   save: ['program', 'depends', 'order'],
   discard: ['reason'],
@@ -3935,7 +3964,7 @@ async function main(argv) {
     const unknown = Object.keys(flags).filter((flag) => flag !== 'spec' && !(FLAGS[name] ?? []).includes(flag));
     if (unknown.length) fail(`opção desconhecida em ${name}: ${unknown.map((flag) => `--${flag}`).join(', ')}. Aceitas: ${(FLAGS[name] ?? []).map((flag) => `--${flag}`).join(', ') || 'nenhuma'}`);
     if (!gitDir()) fail('o projeto precisa ser um repositório git: rode git init');
-    if (TELLS.has(name) && specDirs('active').length === 1 && !onProtected()) {
+    if (TELLS.has(name) && !flags.dry && specDirs('active').length === 1 && !onProtected()) {
       // A história não pode parar o trabalho: se ela falhar, avisa e segue.
       try {
         alone('journal.vez', () => catchUp(activeSpec()));

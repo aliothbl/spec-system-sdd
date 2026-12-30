@@ -182,6 +182,7 @@ Em projeto do GitHub, a instalação também grava `.github/workflows/docs-gate.
 | Entregar uma demanda do começo ao fim | `/spec <o que precisa ser feito>` | `$spec <o que precisa ser feito>` |
 | Continuar de onde parou | `/spec` | `$spec` |
 | Controlar cada etapa | `/spec-open`, `/spec-plan`, `/spec-build`, `/spec-test`, `/spec-close` | os mesmos nomes, com `$` |
+| Saber se a SPEC já pode fechar, sem fechar | `/spec-close --dry` | `$spec-close --dry` |
 
 Pedir em português, sem comando nenhum, também funciona: o `CLAUDE.md` e o `AGENTS.md` do projeto ensinam o ciclo ao modelo.
 

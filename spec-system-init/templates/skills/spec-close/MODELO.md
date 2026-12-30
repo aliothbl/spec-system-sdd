@@ -11,6 +11,8 @@ allowed-tools:
 
 Fechamento da SPEC ativa. $ARGUMENTS
 
+Veio `--dry`, ou o usuário só quer saber se ela já pode fechar? Rode `node scripts/specctl.mjs close --dry`, conte o que falta e pare: ele não roda teste, não grava e não fecha.
+
 As regras do contrato vão sozinhas para a memória das áreas. A você cabe contar o que o código não mostra:
 
 ```
