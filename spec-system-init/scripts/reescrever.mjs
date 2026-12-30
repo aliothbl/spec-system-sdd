@@ -23,7 +23,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { GUIDES, bornFrom, editArea, formerId, parseArea, sameIdea, splitPassages, stems } from '../templates/scripts/specctl.mjs';
+import { GUIDES, bornFrom, editArea, formerId, parseArea, pathspecs, sameIdea, splitPassages, stems } from '../templates/scripts/specctl.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TEXTS = path.join(HERE, '..', 'templates', 'reescrita');
@@ -293,7 +293,7 @@ export function prepare(root, options = {}) {
       write(`${WORK}/mudancas/${flat(area)}.diff`, git(['diff', '-U2', since, from, '--', file]).stdout);
       const parts = [...nativeAreas].filter(([name]) => name === area || (name.startsWith(`${area}/`) && familyOf(`${name}/x`) === area));
       for (const [name, body] of parts) for (const place of ['areas', 'semente']) write(`${WORK}/${place}/${name}.md`, body);
-      const places = unique(parts.flatMap(([name, body]) => parseArea(name, body).files)).map((item) => `:(glob)${item}`);
+      const places = pathspecs(unique(parts.flatMap(([name, body]) => parseArea(name, body).files)));
       const code = places.length ? git(['diff', '--stat=160', '--stat-count=60', since, from, '--', ...places]).stdout : '';
       write(`${WORK}/codigo/${flat(area)}.txt`, `# Provas que sumiram ou mudaram por dentro\n\n${review.get(area).join('\n') || 'nenhuma'}\n\n# Código da área que mudou\n\n${code || 'nada'}\n`);
       write(`${WORK}/provas/${flat(area)}.tsv`, `${unique(proofs.get(area)).join('\n')}\n`);

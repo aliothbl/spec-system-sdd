@@ -31,6 +31,27 @@ describe('teste', { concurrency: 5 }, () => {
     has(out, 'testes do que mudou (2 arquivos): ok, 2 testes');
   });
 
+  caso('área com chaves nos arquivos (src/{pedidos,frete}.js) traz os testes das regras, seja qual for o arquivo que mudou', async (p) => {
+    p.patch('docs/features/pedidos.md', 'src/pedidos.js, test/pedidos.test.js', 'src/{pedidos,frete}.js');
+    p.write('src/loja.js', "export * from './pedidos.js';\n");
+    p.patch('test/pedidos.test.js', '../src/pedidos.js', '../src/loja.js');
+    await p.git('add', '-A');
+    await p.git('commit', '-qm', 'loja');
+    await p.spec();
+    p.patch('src/pedidos.js', 'item.preco * item.qtd', 'item.preco');
+    const { code, out } = await p.sdd(['test']);
+    assert.equal(code, 1, out);
+    has(out, 'testes do que mudou (1 arquivo): FALHOU', 'pedidos/total-soma-itens');
+  });
+
+  caso('provas com chaves (*.test.{js,mjs}) alcançam as duas extensões', async (p) => {
+    p.setManifest({ provas: ['test/**/*.test.{js,mjs}'] });
+    await p.spec(undefined, `${NOVA}nova pedidos/maximo-dez: um pedido tem no máximo 10 itens\n`);
+    p.prove('pedidos/minimo-um-item');
+    p.prove('pedidos/maximo-dez', 'test/maximo.test.mjs');
+    has((await p.sdd(['test'])).out, 'testes do que mudou (2 arquivos): ok, 2 testes', 'contrato: 2 de 2 com prova');
+  });
+
   caso('D7: a suíte completa não repete o que já passou no mesmo código', async (p) => {
     await p.spec(undefined, NOVA);
     p.prove('pedidos/minimo-um-item');

@@ -67,7 +67,8 @@ function whereTheyDiffer(before, after, max) {
   const from = at < max / 2 ? 0 : a.lastIndexOf(' ', at - 40) + 1;
   return [a, b].map((text) => oneLine(from ? `${text.slice(0, text.indexOf(': ') + 2)}…${text.slice(from)}` : text, max));
 }
-const splitList = (text) => (text ?? '').split(',').map((item) => item.replace(/`/g, '').trim()).filter(Boolean);
+/** Itens separados por vírgula. A de dentro das chaves, em "src/{a,b}.js", não separa. */
+const splitList = (text) => (text ?? '').split(/,(?![^{}]*\})/).map((item) => item.replace(/`/g, '').trim()).filter(Boolean);
 
 function now(date = new Date()) {
   const pad = (value) => String(value).padStart(2, '0');
@@ -168,15 +169,21 @@ function manifest() {
   };
 }
 
+/** "src/{a,b}.js" vira "src/a.js" e "src/b.js": o git não entende chaves num pathspec. */
+function openBraces(glob) {
+  const [group, options] = /\{([^{}]+)\}/.exec(glob) ?? [];
+  return group ? options.split(',').flatMap((option) => openBraces(glob.replace(group, () => option.trim()))) : [glob];
+}
+/** Os padrões na forma que o git recebe. */
+export const pathspecs = (globs) => globs.flatMap(openBraces).map((glob) => `:(glob)${glob}`);
 function globToRegex(glob) {
   const source = glob
-    .replace(/[.+^$()|[\]\\]/g, '\\$&')
-    .replace(/\{([^}]+)\}/g, (_, options) => `(?:${options.split(',').join('|')})`)
+    .replace(/[.+^$(){}|[\]\\]/g, '\\$&')
     .replace(/\*\*\/|\*\*|\*|\?/g, (token) => ({ '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' })[token]);
   return new RegExp(`^${source}$`);
 }
 const matcher = (globs) => {
-  const list = globs.map(globToRegex);
+  const list = globs.flatMap(openBraces).map(globToRegex);
   return (file) => list.some((regex) => regex.test(file));
 };
 /** Documentação e a própria ferramenta: mudam sem invalidar a suíte e não contam como código da SPEC. */
@@ -707,8 +714,7 @@ function findProofs(areaNames) {
   if (areaNames.length === 0) return proofs;
   const names = areaNames.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
   const token = new RegExp(`(?<![\\w/.-])((?:${names})/${SLUG})(?![\\w/-]|\\.\\w)`, 'g');
-  const pathspecs = [...manifest().provas, '**/*.rs'].map((glob) => `:(glob)${glob}`);
-  const { out } = git(['grep', '-n', '-I', '--untracked', '-E', `(${names})/[a-z0-9]`, '--', ...pathspecs], { soft: true });
+  const { out } = git(['grep', '-n', '-I', '--untracked', '-E', `(${names})/[a-z0-9]`, '--', ...pathspecs([...manifest().provas, '**/*.rs'])], { soft: true });
   for (const line of out.split('\n')) {
     const match = /^(.+?):(\d+):(.*)$/.exec(line);
     if (!match || isDocs(match[1])) continue;
@@ -901,7 +907,7 @@ function rustUsers(code) {
   }
   if (!modules.size) return [];
   const uses = [...modules].map(([crate, names]) => new RegExp(`\\b${crate}::(?:(?:\\w+::)*|\\{[^;]*?\\b)(?:${names.join('|')})\\b`));
-  const { out } = git(['grep', '-l', '--untracked', '-E', `(${[...modules.keys()].join('|')})::`, '--', ...manifest().provas.map((glob) => `:(glob)${glob}`)], { soft: true });
+  const { out } = git(['grep', '-l', '--untracked', '-E', `(${[...modules.keys()].join('|')})::`, '--', ...pathspecs(manifest().provas)], { soft: true });
   return out.split('\n').filter((file) => file.endsWith('.rs') && isTest(file) && uses.some((use) => use.test(read(file))));
 }
 
@@ -924,7 +930,7 @@ function affectedTests({ spec, areas, proofs, changed, near = false }) {
   if (modules.length) {
     const names = modules.join('|');
     // -f -: com centenas de arquivos, o padrão não cabe na linha de comando
-    const { out } = git(['grep', '-l', '--untracked', '-E', '-f', '-', '--', ...manifest().provas.map((glob) => `:(glob)${glob}`)], { input: `[/."'](${names})(\\.[a-z]+)?["']|(from|import) [A-Za-z0-9_.]*(${names})\n`, soft: true });
+    const { out } = git(['grep', '-l', '--untracked', '-E', '-f', '-', '--', ...pathspecs(manifest().provas)], { input: `[/."'](${names})(\\.[a-z]+)?["']|(from|import) [A-Za-z0-9_.]*(${names})\n`, soft: true });
     out.split('\n').filter((file) => file && isTest(file)).forEach((file) => files.add(file));
   }
   const chosen = [...files].filter((file) => HAS_TESTS.test(read(file)));
