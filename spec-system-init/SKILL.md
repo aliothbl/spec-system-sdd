@@ -42,7 +42,7 @@ Fora do modo automático, o Claude Code pede um ok a cada comando do `specctl`. 
 
 O `CLAUDE.md` precisa dizer o que é o projeto, a stack e os comandos do dia a dia. Falta algo? Complete a partir do README, abaixo do bloco.
 
-## 3. Migrar da v2, v3, v4 ou v4.1
+## 3. Migrar da v2, v3, v4, v4.1 ou v4.2
 
 São duas partes: a mecânica, que um script faz em segundos, e a reescrita da memória em regras com chave e prova, que você conduz com subagentes. A v5 funciona só com a primeira, mas é a segunda que dá o ganho: a leitura traz as regras certas em vez de trechos de texto, e os testes passam a citar o que provam.
 
@@ -54,7 +54,9 @@ node "${CLAUDE_SKILL_DIR}/scripts/migrar.mjs" . --ver
 
 `--ver` só mostra o plano. Ele recusa pasta com mudança não commitada e projeto com SPEC aberta na branch: feche cada uma com a versão antiga, ou acrescente `--guardar-abertas`, que as leva para `docs/future` com o contrato e o que já foi anotado. Mostre ao usuário o que sai, o que vira o quê e a lista "confira". Com o ok, rode sem `--ver`, numa branch própria.
 
-O que acontece: cada item de "Estado atual" vira uma regra com chave; decisões, armadilhas e alternativas rejeitadas mantêm nome e origem; constituição e fluxos vão para a área `projeto`; cada programa continua em `docs/programs/<nome>.md`, com o seu texto e a lista agora refeita pela ferramenta; o roadmap vira a ordem das demandas, e o que dizia além disso vai para `docs/guides`; o aviso (claim) de SPEC que está em outra branch continua em `docs/claims`; SPECs planejadas viram demandas guardadas, com ordem, dependências, anotações de pesquisa, o jeito como cada critério era conferido e o id antigo; o journal e as provas de cada uma vão para `docs/future/<nome>/` e voltam para a pasta da SPEC no `open`; os links para o que mudou de lugar são refeitos. Hook que chegava ao `specctl` antigo sai, mesmo passando por um script do projeto; o workflow `docs-gate.yml` só é trocado se for igual ao que a v4 instalava. O resto de cada área fica como estava. `archive`, `discard`, guias e evidências continuam no lugar e continuam sendo lidos.
+O que acontece: cada item de "Estado atual" vira uma regra com chave; decisões, armadilhas e alternativas rejeitadas mantêm nome e origem; constituição e fluxos vão para a área `projeto`; cada programa continua em `docs/programs/<nome>.md`, com o seu texto e a lista agora refeita pela ferramenta; o roadmap vira a ordem das demandas, e o que dizia além disso vai para `docs/guides`; o aviso (claim) de SPEC que está em outra branch continua em `docs/claims`; SPECs planejadas viram demandas guardadas, com ordem, dependências, anotações de pesquisa, o jeito como cada critério era conferido e o id antigo; o journal e as provas de cada uma vão para `docs/future/<nome>/` e voltam para a pasta da SPEC no `open`; os links para o que mudou de lugar são refeitos. Hook que chegava ao `specctl` antigo sai, mesmo passando por um script do projeto; o workflow `docs-gate.yml` só é trocado se for igual ao que a v4, a v4.1 ou a v4.2 instalava. O resto de cada área fica como estava. `archive`, `discard`, guias e evidências continuam no lugar e continuam sendo lidos.
+
+Projeto da v4.2 em inglês (`"lang": "en"`): os títulos e marcadores do kit passam para o português e o texto continua em inglês. Avise o usuário antes do ok de que a ferramenta e as skills da v5 só falam português. Na reescrita, as regras também ficam em inglês.
 
 Depois:
 

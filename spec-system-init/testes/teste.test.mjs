@@ -196,7 +196,7 @@ describe('teste', { concurrency: 5 }, () => {
   });
 
   caso('zero testes é falha', async (p) => {
-    p.setManifest({ comandos: { suite: 'node -e "console.log(`No tests found`)"', arquivo: '' } });
+    p.setManifest({ comandos: { suite: `node -p "'No tests found'"`, arquivo: '' } });
     await p.spec();
     const { code, out } = await p.sdd(['test', '--all']);
     assert.equal(code, 1);

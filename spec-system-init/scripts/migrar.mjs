@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { joinSections, sameIdea, slugify, splitSections } from '../templates/scripts/specctl.mjs';
 import { hookText, install } from './instalar.mjs';
 import { rebase } from './reescrever.mjs';
+import { PIPELINE_EN, GATE_EN, toPortuguese } from './ingles.mjs';
 
 const SPEC = /SPEC-\d{8}-\d{4}/;
 const SPEC_DIR = /^SPEC-\d{8}-\d{4}/;
@@ -497,6 +498,7 @@ const OLD_RULES = ['ci', 'context', 'formats', 'formats-pipeline', 'interop', 'l
 const OLD_FILES = ['docs/RULES.md', 'docs/CONSTITUTION.md', 'docs/TAXONOMY.md', 'docs/ARCHIVE-INDEX.md', 'docs/PROGRAMS.md', 'docs/DEFERRED.md', 'docs/ROADMAP.md', 'scripts/audit-docs.sh', 'scripts/generate-index.sh', 'scripts/lint-docs.sh'];
 /** Skills e agente que a v4.1 instalava, com a impressão digital de cada arquivo: só sai o que você não alterou. */
 const OLD_PIPELINE = {
+  ...PIPELINE_EN,
   'skills/cria-prd/assets/prd-template.md': '24b91009a446',
   'skills/cria-prd/SKILL.md': '6c30fa3ee42c',
   'skills/cria-techspec/assets/techspec-template.md': '16ffe82dddd4',
@@ -521,7 +523,7 @@ const OLD_PIPELINE = {
 };
 
 /** O workflow que a v4 e a v4.1 instalavam. Diferente disto, é do projeto. */
-const OLD_GATE = '6f2801ebd650';
+const OLD_GATES = ['6f2801ebd650', GATE_EN];
 const GATE = '.github/workflows/docs-gate.yml';
 /** Comandos do specctl antigo que a v5 não tem, ou que nela pedem outras opções. */
 const OLD_COMMAND = /\bspecctl(?:\.mjs)?["'`]?[\s,]+["'`]?(?:self-test|audit|index|verify|stamp|digest|rollup|entrypoints|capsule|log|check|new|activate|archive|next|lint --strict)\b/;
@@ -541,6 +543,8 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   const at = (...parts) => path.join(root, ...parts);
   const exists = (file) => fs.existsSync(at(file));
   const read = (file) => (exists(file) ? normalize(fs.readFileSync(at(file), 'utf8')) : '');
+  /** Documento do processo antigo, com os marcadores em português mesmo quando o projeto os escrevia em inglês. */
+  const readOld = (file) => toPortuguese(read(file));
   const list = (dir) => (exists(dir) ? fs.readdirSync(at(dir), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)) : []);
   const walk = (dir) => list(dir).flatMap((item) => (item.isDirectory() ? walk(`${dir}/${item.name}`) : [`${dir}/${item.name}`]));
   const git = (...args) => spawnSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
@@ -572,9 +576,9 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   const isDir = (file) => exists(file) && fs.statSync(at(file)).isDirectory();
 
   // O que os mapas antigos sabiam sobre cada área entra na própria área.
-  const architecture = readArchitecture(read('docs/ARCHITECTURE.md'));
+  const architecture = readArchitecture(readOld('docs/ARCHITECTURE.md'));
   const taxonomy = new Map();
-  for (const line of withoutComments(read('docs/TAXONOMY.md')).split('\n')) {
+  for (const line of withoutComments(readOld('docs/TAXONOMY.md')).split('\n')) {
     const match = /^- ([a-z0-9/-]+)\s*(?:—|–|-|:)\s*(.+)$/.exec(line);
     if (!match) continue;
     const aliases = /\(aliases[^:]*:\s*([^)]+)\)/i.exec(match[2]);
@@ -604,7 +608,7 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   let retired = 0;
   let prose = 0;
   for (const [name, place] of places) {
-    const text = read(place);
+    const text = readOld(place);
     const extraFiles = architecture.map.filter(({ area, region }) => area === name).flatMap(({ region }) => regionPaths(region, isDir, exists)).filter((file) => (file.endsWith('/**') ? exists(file.slice(0, -3)) : /[*?{]/.test(file) || exists(file)));
     const known = taxonomy.get(name) ?? {};
     const area = migrateArea(name, text, { isDir, extraFiles, extraKeywords: known.keywords, summary: known.summary, tracked, origin });
@@ -623,11 +627,11 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   if (retired) notes.push(`${plural(retired, 'decisão já substituída saiu', 'decisões já substituídas saíram')} das áreas; continuam no git`);
 
   // Se a constituição voltou numa branch antiga, só o que ela tem de novo entra: o resto já está na área, talvez reescrito.
-  const migrated = (file) => (done && manifest.migrado_de ? git('show', `${manifest.migrado_de}:${file}`).stdout ?? '' : '');
+  const migrated = (file) => (done && manifest.migrado_de ? toPortuguese(git('show', `${manifest.migrado_de}:${file}`).stdout ?? '') : '');
   const oldPrinciples = new Set(readPrinciples(migrated('docs/CONSTITUTION.md')).map(({ text }) => text));
   // E o que o lado da v5 já dizia no último merge, mesmo reescrito depois da migração, não foi a branch antiga que trouxe.
   const ours = (done ? git('log', '-1', '--merges', '--format=%P').stdout.trim().split(' ') : []).filter((side) => side && /"schema":\s*"sdd-5"/.test(git('show', `${side}:docs/.spec-system.json`).stdout ?? ''));
-  const oldFlows = new Set([migrated('docs/ARCHITECTURE.md'), ...ours.map((side) => git('show', `${side}:docs/ARCHITECTURE.md`).stdout ?? '')].flatMap((text) => readArchitecture(text).flows));
+  const oldFlows = new Set([migrated('docs/ARCHITECTURE.md'), ...ours.map((side) => toPortuguese(git('show', `${side}:docs/ARCHITECTURE.md`).stdout ?? ''))].flatMap((text) => readArchitecture(text).flows));
   const principles = readPrinciples(read('docs/CONSTITUTION.md')).filter(({ text }) => !oldPrinciples.has(text));
   const flows = architecture.flows.filter((flow) => !oldFlows.has(flow));
   if (principles.length || flows.length) {
@@ -703,11 +707,11 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   const position = new Map();
   const discarded = list('docs/discard').map(({ name }) => name);
   const programs = [];
-  for (const file of walk('docs/programs').filter((name) => name.endsWith('.md') && read(name).split('\n').some((line) => PROGRAM_LINE.test(line)))) {
+  for (const file of walk('docs/programs').filter((name) => name.endsWith('.md') && readOld(name).split('\n').some((line) => PROGRAM_LINE.test(line)))) {
     const base = path.posix.basename(file, '.md');
     const name = /^[a-z0-9][\w-]*$/.test(base) ? base : slugify(base, 8);
     const closed = [];
-    for (const line of read(file).split('\n')) {
+    for (const line of readOld(file).split('\n')) {
       const [, elsewhereToo, cited, needs] = PROGRAM_LINE.exec(line) ?? [];
       const owner = cited && !elsewhereToo && specOf(cited);
       if (!owner) continue;
@@ -722,7 +726,7 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
       }
     }
     const place = `docs/programs/${name}.md`;
-    const own = programText(read(file), (id) => Boolean(specOf(id)) || discarded.includes(id)) || `# Programa: ${name}`;
+    const own = programText(readOld(file), (id) => Boolean(specOf(id)) || discarded.includes(id)) || `# Programa: ${name}`;
     // As marcas e a linha das fechadas são as que o specctl refaz: o "lint --fix" da instalação completa a lista.
     writes.set(place, `${rebase(own, file, place, moved, exists)}\n\n<!-- sdd:programa: lista refeita pelo specctl; escreva fora das marcas -->\n\n${closed.length ? `Fechadas na versão antiga (${closed.length}): ${unique(closed).sort().join(', ')}\n\n` : ''}<!-- /sdd:programa -->\n`);
     if (place !== file) removals.push(file);
@@ -784,7 +788,7 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
       const text = futureText({ main, id, extras, depends: waits, built, order: order.indexOf(id) + 1 || position.get(id) || Number(storedField('Ordem')) || null, kept: along.length > 0, program: programOf.get(id) ?? (storedField('Programa') || null) ?? /^\*\*Programa(?::\*\*|\*\*:)\s*([a-z0-9][\w-]*)/m.exec(main)?.[1] ?? null, notes: researchNotes({ memory: get('memory.md'), journal: get('journal.md'), state: get('state.md') }), open: isOpen });
       return settle(elsewhere.has(id) ? `${text}\nEspera também, em outro repositório: ${elsewhere.get(id).join(', ')}.\n` : text, `${dir}/main.md`, place);
     };
-    const fresh = convert({ names: walk(dir).map((file) => file.slice(dir.length + 1)), get: (name) => read(`${dir}/${name}`), isOpen: open.includes(id) }, (note) => notes.push(note));
+    const fresh = convert({ names: walk(dir).map((file) => file.slice(dir.length + 1)), get: (name) => readOld(`${dir}/${name}`), isOpen: open.includes(id) }, (note) => notes.push(note));
     const asWas = () => {
       const was = manifest.migrado_de ? git('ls-tree', '-r', '--name-only', manifest.migrado_de, `docs/future/${id}/`, `docs/active/${id}/`).stdout.split('\n').filter(Boolean) : [];
       const home = was.find((file) => file.endsWith(`/${id}/main.md`))?.slice(0, -'main.md'.length);
@@ -798,7 +802,7 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   const archiveLink = (id) => `[${id}](../archive/${id}/main.md)`;
   const carried = new Map();
   const groups = new Map();
-  for (const item of archived.filter((id) => !seen.has(id)).flatMap((id) => readAccepted(id, read(`docs/archive/${id}/main.md`)))) {
+  for (const item of archived.filter((id) => !seen.has(id)).flatMap((id) => readAccepted(id, readOld(`docs/archive/${id}/main.md`)))) {
     // O que foi levado para outra SPEC está nela: aqui, seria pedido duas vezes.
     const target = item.to && specOf(item.to);
     if (target && target !== item.id) {
@@ -823,7 +827,7 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
 
   for (const file of ['CLAUDE.md', 'AGENTS.md']) {
     if (!exists(file) || done) continue;
-    const text = cleanEntry(read(file));
+    const text = cleanEntry(readOld(file));
     writes.set(file, text);
     const stale = splitSections(text).filter(({ title, lines }) => title && /\b(?:state|memory|journal)\.md\b|docs\/(?:RULES|active)|(?:lint|audit)-docs|generate-index/.test(lines.join('\n'))).map(({ title }) => title);
     if (stale.length) notes.push(`${file}: ${plural(stale.length, 'seção ainda fala', 'seções ainda falam')} do processo antigo; acerte ou tire: ${stale.join(', ')}`);
@@ -915,7 +919,7 @@ export function planMigration(root, { keepOpen = false, leftovers = false } = {}
   if (busy.length && !done) notes.push(`há SPEC em andamento em outras branches: ${busy.join(', ')}. Feche cada uma com a versão antiga antes de trazer esta migração para elas; ou traga a migração e rode lá "migrar.mjs --restos" e "reescrever.mjs preparar --ramo <branch>"`);
 
   const gateText = read(GATE);
-  const keepGate = Boolean(gateText) && digest(GATE) !== OLD_GATE;
+  const keepGate = Boolean(gateText) && !OLD_GATES.includes(digest(GATE));
   if (keepGate && !done) {
     const wrong = gateText.split('\n').flatMap((line, index) => (!/^\s*#/.test(line) && OLD_COMMAND.test(line) ? [index + 1] : []));
     notes.push(`${GATE} ficou, porque foi ajustado pelo projeto.${wrong.length ? ` ${wrong.length === 1 ? 'A linha' : 'As linhas'} ${wrong.join(', ')} ${wrong.length === 1 ? 'chama' : 'chamam'} o que a v5 não tem.` : ''} O passo que a v5 usa no PR, com BASE igual a github.event.pull_request.base.sha: node scripts/specctl.mjs lint --ci --base "$BASE"`);

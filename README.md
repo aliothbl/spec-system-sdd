@@ -4,6 +4,8 @@ O Spec System SDD é um kit de *Spec-Driven Development* para desenvolver softwa
 
 A ideia central: os arquivos Markdown de `docs/` são a fonte da verdade do projeto. Eles dizem o que o sistema faz, por que faz assim e o que já deu errado. O código os cumpre. Toda mudança de comportamento passa por uma SPEC, com abertura, levantamento, desenvolvimento, teste e fechamento, e o que se aprende nela volta para a memória do projeto.
 
+Este repositório é um fork de [danilo-pimentel/spec-system-sdd](https://github.com/danilo-pimentel/spec-system-sdd). Ele acompanha a v5 original e acrescenta a [migração da v4.2](#projeto-na-v42), versão que só existiu aqui, e correções para Linux e macOS.
+
 A versão atual é a **5.0**. Funciona no **Claude Code** e no **Codex**, com a mesma memória e a mesma ferramenta, em projeto de qualquer linguagem. A ferramenta é a `scripts/specctl.mjs`, uma CLI Node.js sem dependências npm.
 
 ## Para que serve
@@ -106,7 +108,7 @@ As medições são de dezembro de 2026.
 
 | Branch | Conteúdo |
 | --- | --- |
-| `main` e [`v5`](https://github.com/danilo-pimentel/spec-system-sdd/tree/v5) | Versão atual. Contrato lacrado, regra ligada ao teste, Claude Code e Codex, migração das versões anteriores. |
+| `main` | Versão atual: a [`v5`](https://github.com/danilo-pimentel/spec-system-sdd/tree/v5) original, com contrato lacrado, regra ligada ao teste, Claude Code e Codex e migração das versões anteriores, mais o que este fork acrescenta. |
 | [`v4.1`](https://github.com/danilo-pimentel/spec-system-sdd/tree/v4.1) | Versão 4.1, com `close`, `log` e `check`, e as oito skills do pipeline de PRD e TechSpec. |
 | [`v4`](https://github.com/danilo-pimentel/spec-system-sdd/tree/v4) | Versão 4 original, com `specctl.mjs`, journal e hooks. |
 | [`v3`](https://github.com/danilo-pimentel/spec-system-sdd/tree/v3) | Versão 3, com `state.md`, `memory.md` e scripts em shell. |
@@ -127,7 +129,7 @@ node --version
 ### 2. Instale o kit na máquina
 
 ```sh
-git clone https://github.com/danilo-pimentel/spec-system-sdd.git
+git clone https://github.com/aliothbl/spec-system-sdd.git
 node spec-system-sdd/spec-system-init/scripts/instalar.mjs --global
 ```
 
@@ -147,7 +149,7 @@ O mesmo comando serve para todas as situações:
 | --- | --- |
 | Projeto novo | Instala a CLI, as skills `/spec-*`, o revisor, os hooks e o manifesto. |
 | Projeto com código | Instala do mesmo jeito e propõe levantar a memória inicial, com um subagente por área, mais os fluxos que cruzam áreas (pedido → pagamento → estoque), um por linha na área `projeto`. |
-| Projeto na v2, v3, v4 ou v4.1 | Mostra o plano de migração e espera o seu ok antes de gravar. |
+| Projeto na v2, v3, v4, v4.1 ou v4.2 | Mostra o plano de migração e espera o seu ok antes de gravar. |
 | Projeto na v5 | Atualiza o que é do kit e preserva a memória e os seus ajustes. |
 
 O instalador só escreve no que é dele. Em `CLAUDE.md` e `AGENTS.md`, mexe apenas entre as marcas `sdd:`, e os hooks são somados aos que já existem. Nada é commitado sem o seu pedido. Os hooks passam a valer na sessão seguinte.
@@ -299,6 +301,16 @@ A migração tem duas partes:
 O passo a passo, incluindo SPEC que estava no meio do desenvolvimento e branch antiga que chega depois, está no [SKILL.md](spec-system-init/SKILL.md).
 
 A v5 não usa as skills do pipeline da v4.1 nem o agente `task-reviewer`: o ciclo dela já cobre esse trabalho.
+
+### Projeto na v4.2
+
+A v4.2 só existiu neste fork. Ela escrevia em inglês nos projetos com `"lang": "en"` e chamava as skills do pipeline de `sdd-*`. O migrador lê os dois idiomas e o comando é o mesmo. O que muda para o projeto em inglês:
+
+- os títulos e marcadores do kit passam para o português, porque a v5 só escreve neles;
+- o texto do projeto continua em inglês, como estava;
+- as mensagens da ferramenta e as skills `/spec-*` passam a ser em português.
+
+As skills `sdd-*`, o agente `sdd-task-reviewer` e o `docs-gate.yml` da v4.2 saem ou são trocados só se o projeto não os alterou.
 
 ## Mexer no kit
 

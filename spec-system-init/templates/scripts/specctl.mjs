@@ -1350,7 +1350,8 @@ function makeCopy(target, files, ignored) {
 function removeCopies(base) {
   const unlink = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isSymbolicLink()) fs.rmdirSync(path.join(dir, entry.name));
+      // No Windows a ligação é uma junção, que sai como pasta; no Linux e no macOS é um link, e rmdir o recusa.
+      if (entry.isSymbolicLink()) fs[process.platform === 'win32' ? 'rmdirSync' : 'unlinkSync'](path.join(dir, entry.name));
       else if (entry.isDirectory()) unlink(path.join(dir, entry.name));
     }
   };
