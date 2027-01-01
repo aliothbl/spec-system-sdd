@@ -1,0 +1,14 @@
+{
+  "SessionStart": [
+    { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PROJECT_DIR}/scripts/specctl.mjs\" brief", "timeout": 20 }] }
+  ],
+  "UserPromptSubmit": [
+    { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PROJECT_DIR}/scripts/specctl.mjs\" ouvir", "timeout": 10 }] }
+  ],
+  "PostToolUse": [
+    { "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PROJECT_DIR}/scripts/specctl.mjs\" ouvir", "timeout": 10 }] }
+  ],
+  "PreToolUse": [
+    { "matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PROJECT_DIR}/scripts/specctl.mjs\" guarda", "timeout": 10 }] }
+  ]
+}

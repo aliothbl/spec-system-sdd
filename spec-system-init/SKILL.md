@@ -1,328 +1,157 @@
 ---
 name: spec-system-init
-description: Initialize, upgrade, or bootstrap the SPEC-driven documentation system v4 (journal + specctl + hooks + claims) in a workspace. Creates docs/ (RULES.md core + rules/, features/, active/, future/, archive/, discard/, claims/, programs/), scripts/specctl.mjs, Claude Code hooks, CI docs-gate, the sdd-* pipeline skills and generated CLAUDE.md/AGENTS.md. Upgrades v3 → v4 and 4.1.x → 4.2.0. Use when the user says "init doc system", "setup specs", "bootstrap docs", "upgrade specs", "migrate specs v3 to v4", "upgrade the spec system", "bootstrap brownfield", "document existing project with specs" (PT: "inicializar sistema de documentação", "atualizar sistema de documentação", "migrar specs v3 para v4"), or is starting a new project that needs disciplined spec-based documentation.
-version: 4.2.0
+description: Instala, atualiza ou migra o SDD v5, o desenvolvimento por SPECs em que os MDs de docs/ são a fonte da verdade do projeto (comandos /spec, specctl, hooks e memória por área), no Claude Code e no Codex. Também levanta a memória inicial de um projeto que já tem código. Use quando o usuário disser "inicializar sistema de documentação", "setup specs", "init doc system", "bootstrap docs", "upgrade specs", "migrar specs v2, v3 ou v4 para v5", "atualizar sistema de documentação", "bootstrap brownfield", "documentar projeto existente com specs", ou estiver começando um projeto que precise de documentação por specs.
 ---
 
-# spec-system-init v4.2
+# SDD v5: instalar, atualizar, migrar
 
-Initializes, upgrades (v3 → v4, 4.1.x → 4.2.0) or bootstraps (brownfield) the SPEC-driven system in the current workspace. Manifest schema: `sdd-4.0` · kit `VERSION`: `4.2.0` (`init` writes the value of `specctl --version` as `template_revision`). Source of truth for formats: `docs/rules/formats.md` (templates in this skill).
+Os scripts fazem a parte mecânica. A você cabe o que eles não sabem: conferir se os comandos de teste funcionam, escrever a memória inicial e explicar ao usuário o que mudou.
 
-**Language.** These docs are English only. The CLI is bilingual: it reads PT and EN document markers, writes new content in the manifest's `"lang"` (`pt` | `en`; absent = `pt`), and prints its messages in that language. `init --lang pt|en` sets it.
+- Migração apaga arquivos do processo antigo: mostre o plano e espere o ok antes de gravar.
+- Nada é commitado sem o usuário pedir.
+- Não pergunte o que o projeto já responde (`package.json`, README, CLAUDE.md, CI).
 
-**Safety rules for this skill:** NEVER run a destructive step (overwrite, move, delete a file, run a script that changes state) without listing what will happen and getting explicit confirmation. Both UPGRADE modes **always show the full plan before applying any change**. Never commit — the user decides.
+## 1. Situação do projeto
 
-## Mode routing
-
-| State detected in the workspace | Mode |
+| O que existe | Caminho |
 |---|---|
-| No `docs/` (or `docs/` without a spec system) | **INIT** |
-| `CLAUDE.md`/`AGENTS.md`/`.claude/settings.json` already exist | **INIT** with **MERGE** sub-mode (never overwrite blindly) |
-| `docs/RULES.md` exists AND `docs/.spec-system.json` does NOT | **UPGRADE v3 → v4** |
-| `docs/.spec-system.json` with `template_revision` < `4.2.0` | **UPGRADE 4.1.x → 4.2.0** |
-| `docs/.spec-system.json` with `template_revision` ≥ `4.2.0` | Already current → report; offer repair (`entrypoints`, `lint`, hook re-merge; with `lang: pt`, the skill-name rewrite of V.1 step 7 when `docs/rules/` still names the old skills) |
-| Substantial code without documented features (after init/upgrade) | Offer **BROWNFIELD** |
+| `docs/.spec-system.json` com `sdd-5` | atualizar: passo 2 |
+| `docs/.spec-system.json` com `sdd-4.0`, ou `docs/RULES.md` da v2 ou da v3 | migrar: passo 3 |
+| nenhum dos dois | instalar: passo 2, e o passo 4 se já houver código |
 
-In EVERY mode, also run **Environment detection** (own section below).
+Precisa de git e de Node 18 ou mais novo. O projeto não precisa ser em Node.
 
----
-
-## INIT MODE
-
-### Step 1 — Inspect current state
-
-Detect with `ls`/Read (try-catch):
-- `docs/.spec-system.json` exists? → route by `template_revision` (table above).
-- `docs/RULES.md` without manifest? → switch to **UPGRADE v3 → v4**.
-- `docs/` exists with other content? → **STOP**. Ask: "`docs/` already exists. Abort (A) or continue merging (M)?" Default: abort.
-- `CLAUDE.md` / `AGENTS.md` at the root? → mark for MERGE (Step 7); do not overwrite.
-- `.claude/settings.json` exists? → mark for hook merge (Step 6).
-- `.github/workflows/docs-gate.yml` exists? → ask before overwriting.
-- Git repo? Current branch? No git: warn that branch hooks, claims and R.2 depend on git and suggest `git init` (run only with confirmation).
-- Node available (`node --version`)? 20+ recommended, 18 still works. No Node: warn that specctl, hooks and CI will not work and ask for a decision.
-
-### Step 2 — Analyze the project (do NOT ask what is already documented)
-
-**BEFORE asking anything**, read what exists to infer placeholder values. The user must not retype what is already documented.
-
-**Inference sources (try in order, stop at the first hit):**
-
-**Project name (`{{PROJECT_NAME}}`):**
-1. `CLAUDE.md` → first heading `# CLAUDE.md — <NAME>` or `# <NAME>`
-2. `README.md` / `readme.md` → first `# heading`
-3. `package.json` → `"name"` (monorepo: use the root name or ask)
-4. `pyproject.toml` → `[project] name` or `[tool.poetry] name`
-5. `Cargo.toml` → `[package] name`
-6. `go.mod` → `module <name>` (last segment after `/`)
-7. `composer.json` → `"name"`
-8. `Gemfile` / `*.gemspec` → their usual pattern
-9. Fallback: root folder name (basename of cwd)
-
-**Description (`{{PROJECT_DESC}}`):**
-1. `CLAUDE.md` → first paragraph after the heading
-2. `README.md` → first paragraph after the heading (skip badges)
-3. `package.json` → `"description"`
-4. `pyproject.toml` → `description`
-5. `Cargo.toml` → `description`
-6. Fallback: `"_(add description)_"`
-
-**Stack (`{{STACK}}`)** — combine sources:
-1. `package.json` → `"type": "module"`, main deps (react, vue, svelte, next, nuxt, astro, express, fastify, nest, hono, elysia), devDeps (typescript, vite, webpack). Build a string like "Node.js + TypeScript + React + Vite".
-2. `pyproject.toml` / `requirements.txt` → Python + frameworks (fastapi, flask, django, pydantic)
-3. `Cargo.toml` → Rust + frameworks (axum, actix, rocket, tokio)
-4. `go.mod` → Go + libs (gin, echo, fiber)
-5. `*.csproj` / `*.sln` → .NET
-6. `pom.xml` / `build.gradle` → Java/Kotlin + Spring etc.
-7. `Gemfile` → Ruby + Rails etc.
-8. `Dockerfile` / `docker-compose.yml` → add "Docker"
-9. Databases from `.env.example`, `docker-compose.yml`, deps (`mysql2`, `pg`, `mongodb`, `mssql`, `@prisma/client`, `typeorm`)
-10. Fallback: most frequent file extensions
-
-**Commands (`{{DEV_COMMANDS}}`):**
-1. `package.json` → `"scripts"`: pick `install`/`ci`, `dev`/`start`, `build`, `test`, `lint`.
-2. `Makefile` → common targets (`install`, `dev`, `test`, `build`, `run`)
-3. `pyproject.toml` → `[tool.poetry.scripts]` or common commands
-4. `README.md` → "Installation" / "Getting started" section — extract ```` ```bash/sh/shell ```` blocks
-5. `CLAUDE.md` → copy a "Commands" section if present
-6. Fallback: placeholder block ```` ```bash\n# (add commands)\n``` ````
-
-**Mechanical labels:** from the detected commands, derive the 5 manifest labels `commands: { test, typecheck, lint, dev, e2e }` (empty string when absent). Detect the package manager from the lockfile (`bun.lock*`→bun, `pnpm-lock.yaml`→pnpm, `yarn.lock`→yarn, `package-lock.json`→npm) and store the FULL runnable command (e.g. `pnpm test`, `pnpm tsc --noEmit`). Hooks, CI, `verify:` and the pipeline skills read these labels.
-
-**Language (`lang`):** detect the prose language of `README.md` and `CLAUDE.md` (Portuguese → `pt`, English → `en`). Unclear, mixed or no prose → `en`.
-
-### Step 3 — Show detected values and ask for confirmation
-
-Show the pre-filled values with their sources in **ONE message** and ask the user to confirm or edit:
+## 2. Instalar ou atualizar
 
 ```
-Detected in the workspace:
-
-Name: <value>                     (source: <file>)
-Description: <value>              (source: <file>)
-Stack: <value>                    (source: <file(s)>)
-Commands (manifest labels):
-   test=<...> · typecheck=<...> · lint=<...> · dev=<...> · e2e=<...>
-                                  (source: <file>)
-Language: <pt|en>                 (source: <file> | default)  — language the CLI writes documents and messages in
-Policy: standard                  (strict available: L1 reads require confirmation again, as in v3)
-Interop: <none | proposal — see Environment detection>
-
-Reply "ok" to use these values, OR
-edit any of them (e.g. "stack: Bun + React + Elysia", "language: pt").
+node "${CLAUDE_SKILL_DIR}/scripts/instalar.mjs" .
 ```
 
-"ok" → proceed. An edited field → apply it and keep the rest. Nothing detected at all → ask the classic questions one at a time, saying so.
+Pode rodar quantas vezes quiser. Ele grava `scripts/specctl.mjs`, as skills `/spec-*`, o revisor, os hooks (somados aos que já existem), o bloco do `CLAUDE.md` e do `AGENTS.md` (só entre as marcas `sdd:`) e o manifesto. Memória, ajustes do manifesto e o resto desses arquivos ficam como estão. Em projeto do GitHub, grava também `.github/workflows/docs-gate.yml`; se o que está lá já usa o `specctl.mjs`, não mexe nele e avisa na saída.
 
-### Step 4 — Create the structure
+**Codex.** O mesmo projeto serve aos dois: `.agents/skills` (lá se chama com `$spec`), `.codex/agents`, `.codex/hooks.json` e o `AGENTS.md` saem na mesma instalação. Avise o usuário de que o Codex só lê isso em projeto confiável e só roda hook depois que ele aprova uma vez, em `/hooks`; quando o kit muda um hook, ele pede de novo. Sem os hooks o ciclo funciona, mas o pedido do usuário não entra sozinho na SPEC. Não quer nada disso no projeto? `--sem-codex`.
 
-1. Copy `templates/scripts/specctl.mjs` → `scripts/specctl.mjs`.
-2. Run `node scripts/specctl.mjs init --lang <lang>`. It creates the empty `docs/{features,active,future,archive,discard,claims,programs}/` + `.scratch/`, the manifest `docs/.spec-system.json`, the `TAXONOMY.md`, `CONSTITUTION.md` and `ROADMAP.md` stubs in the chosen language (never overwriting existing files), the generated indexes (`INDEX.md`, `ARCHIVE-INDEX.md`, `PROGRAMS.md`) and the `.gitignore` lines (`docs/active/**/tmp/`, `.scratch/`; appended only when missing — check).
-3. Copy the templates:
+Depois confira os comandos que ele descobriu, porque todo o ritmo da v5 depende deles:
 
-| Skill template | Destination |
-|---|---|
-| `templates/RULES.md` | `docs/RULES.md` |
-| `templates/rules/*.md` (10 files: formats, formats-pipeline, lifecycle, context, retrieval, verification, programs, team, interop, ci) | `docs/rules/` |
-| `templates/ARCHITECTURE.md` | `docs/ARCHITECTURE.md` |
-| `templates/commands/spec.md` | `.claude/commands/spec.md` |
-| `templates/skills/sdd-*` (8 pipeline skills + assets) | the project's `.claude/skills/` (vendored by default — self-contained repo) |
-| `templates/agents/sdd-task-reviewer.md` | `.claude/agents/sdd-task-reviewer.md` |
-| `templates/ci/docs-gate.yml` | `.github/workflows/docs-gate.yml` |
+1. Rode `arquivo` com um teste só, `rapida` e `suite` uma vez cada, anotando o tempo. O que estiver errado ou vazio, corrija: `instalar.mjs . --suite "..." --rapida "..." --arquivo "... {arquivos}" --tipos "..." --lint "..."`. No `--arquivo`, `{arquivos}` são os testes a rodar, `{pastas}` os pacotes (Go), `{nomes}` as classes (Java, C#) e `{cargo}` os alvos de cada pacote (Rust); `{nomes: --tests }` troca o separador.
+2. `provas` precisa alcançar todos os arquivos de teste do projeto, e só eles.
+3. `provas_lentas`: teste que sobe servidor, navegador ou banco. Fica fora das rodadas parciais e só roda na suíte completa.
+4. Suíte que passa de 15 minutos: aumente `tempo_limite_min` no manifesto (o padrão é 20). Suíte que nem cabe na máquina: ponha em `--suite` o portão que o time roda antes de entregar, não o projeto inteiro.
 
-Do not copy an `INDEX.md` stub: `init` already generated the indexes, and `specctl index` owns them. Keep the `TAXONOMY.md`/`CONSTITUTION.md` stubs that `init` wrote.
+Fora do modo automático, o Claude Code pede um ok a cada comando do `specctl`. Pergunte ao usuário se ele quer liberar só esse script neste projeto; se quiser, rode `instalar.mjs . --permitir`.
 
-Dates and times ALWAYS come from the real clock (`node scripts/specctl.mjs stamp`; before specctl exists, `date +"%Y-%m-%d %H:%M"`). NEVER timestamps from training data.
+O `CLAUDE.md` precisa dizer o que é o projeto, a stack e os comandos do dia a dia. Falta algo? Complete a partir do README, abaixo do bloco.
 
-### Step 5 — Write the manifest values
+## 3. Migrar da v2, v3, v4 ou v4.1
 
-Update `docs/.spec-system.json` (valid JSON; fields in `docs/rules/formats.md` and `docs/rules/team.md`): `policy` confirmed in Step 3, `interop` per Environment detection, `team` (`solo` unless the user says `multi`), `product: null`, `commands` = labels from Step 2. Keep `lang`, `schema`, `template_revision` and `installed_at` as `init` wrote them. Parse to validate before writing.
+São duas partes: a mecânica, que um script faz em segundos, e a reescrita da memória em regras com chave e prova, que você conduz com subagentes. A v5 funciona só com a primeira, mas é a segunda que dá o ganho: a leitura traz as regras certas em vez de trechos de texto, e os testes passam a citar o que provam.
 
-### Step 6 — Install hooks (non-destructive merge)
-
-Fragment: `templates/hooks-settings.json` (SessionStart `startup|resume|clear`→`brief`, SessionStart `compact`→`brief --compact`, UserPromptSubmit→`capsule`, PreToolUse `Read|Grep|Glob`→`guard-read`, PreToolUse `Write|Edit|MultiEdit`→`guard-write`, PostToolUse→`stamp-check`, PreCompact→`brief --compact`, Stop→`session-close`). Every command has the form `node "$CLAUDE_PROJECT_DIR/scripts/specctl.mjs" <sub>`, which keeps working when the session changes directory.
-
-- `.claude/settings.json` does NOT exist → write the fragment as is.
-- It exists → **MERGE**: Read + parse; for each event in the fragment, append the specctl entries not yet present (idempotent: skip when an entry with `specctl.mjs` and the same subcommand exists). An old specctl entry with a relative path (`node scripts/specctl.mjs <sub>`) → **replace** it with the fragment's form; never keep both. **NEVER remove, reorder or change hooks that do not mention `specctl.mjs`.** Validate the resulting JSON before writing; if parsing fails, show the fragment and ask for a manual merge without writing.
-
-### Step 7 — Generate CLAUDE.md/AGENTS.md with `entrypoints`
-
-`node scripts/specctl.mjs entrypoints` is the single source of `CLAUDE.md` and `AGENTS.md`. It writes the imperative block (TIER-0 hard bans + first action) at the TOP, and preserves the project block between `<!-- project:start -->` and `<!-- project:end -->` (PT repos: `<!-- projeto:início -->` / `<!-- projeto:fim -->`; both are read). The generated `CLAUDE.md` imports `@docs/RULES.md`; `AGENTS.md` tells the agent to read it. Budgets: `CLAUDE.md` ≤ 6,000 B, `AGENTS.md` ≤ 6,200 B — `entrypoints` warns when the project block pushes a file over.
-
-**HARD RULE:** the generated imperative block ALWAYS sits at the START of the file, right after the `# <title>` line, before any other section (product, stack, architecture, conventions, commands). Never move project content above it.
-
-- **No existing CLAUDE.md/AGENTS.md:** run `entrypoints`, then fill the generated project block with the Step 3 values (description, stack, dev commands). Project-specific content lives ONLY inside the project block — that is the only part that survives regeneration.
-- **MERGE (file exists):**
-  1. Read the current file.
-  2. If it has a v3 block (`## AVISO IMPERATIVO PRA IA` / `Primeira ação obrigatória`): warn and ask whether to replace it with the generated block (recommended) or keep it.
-  3. If it has no project markers, wrap the existing project content (minus any replaced v3 block) in `<!-- project:start -->` … `<!-- project:end -->` in place. **Without markers, `entrypoints` discards the old content.**
-  4. Run `entrypoints` and confirm the project block came through unchanged (zero diff inside the markers).
-  **NEVER append the imperative sections at the end** — it breaks the hard rule.
-
-### Step 8 — Smoke test
-
-Run `node scripts/specctl.mjs index`, then `node scripts/specctl.mjs lint`. Target on a clean init: **0 errors, 0 warnings**. Anything else → fix before reporting (never deliver a system that fails at birth). Optional: offer `node scripts/specctl.mjs self-test`.
-
-### Step 9 — Final report
-
-Use the **Standard report** (below), including the branch protection instruction.
-
----
-
-## UPGRADE MODE 4.1.x → 4.2.0
-
-**Detection:** `docs/.spec-system.json` exists with `template_revision` < `4.2.0`. The document format does not change: the 4.2 CLI reads every 4.1 document. From 4.0.x, setting the revision also turns on the guards gated at `template_revision ≥ 4.1.0` — say so in the plan.
-
-### V.1 — Show the plan (mandatory, before any change)
-
-List in ONE message what will happen, then wait for explicit confirmation. Nothing is applied before.
-
-1. Copy the new `templates/scripts/specctl.mjs` → `scripts/specctl.mjs`.
-2. Remove the old PT-named pipeline folders from `.claude/skills/` (`cria-prd`, `cria-techspec`, `criar-tasks`, `executar-task`, `task-review`, `executar-review`, `executar-qa`, `executar-bugfix`) and `.claude/agents/task-reviewer.md`; copy `templates/skills/sdd-*` and `templates/agents/sdd-task-reviewer.md`. Show local changes in the old folders before deleting. **Warn** when `~/.claude/skills/` holds global copies with the same names as the vendored skills (old or new): the user should check with `/skills` which copy loads, and remove or update stale global copies themselves — this skill never touches them.
-3. Replace `.claude/commands/spec.md` with `templates/commands/spec.md` (routes `close | status | pause | resume | import`; PT words stay as aliases). Diff first if the user customized it.
-4. Replace `.github/workflows/docs-gate.yml` with `templates/ci/docs-gate.yml`. The 4.2 workflow drops the `regen-index` job that pushed regenerated indexes to `main`: stale or missing indexes now fail the PR ("Index check"), so they are committed in the PR itself. Diff first if the user customized it (e.g. a protected branch other than `main`, which must be carried into the main-gate `if:`). No workflow → offer to install it.
-5. In `.claude/settings.json`, rewrite every specctl hook command to `node "$CLAUDE_PROJECT_DIR/scripts/specctl.mjs" <sub>`, add `clear` to the SessionStart matcher (`startup|resume|clear`), and add any specctl entry from `templates/hooks-settings.json` that is missing. Never touch hooks that do not mention `specctl.mjs`.
-6. Ask about language:
-   - **Keep `pt`** (default for existing projects): leave `lang` as it is; the existing PT `docs/RULES.md` and `docs/rules/` stay.
-   - **Switch to `en`**: set `"lang": "en"` and copy the EN `templates/RULES.md` → `docs/RULES.md` and `templates/rules/*.md` → `docs/rules/` (diff first if customized). Existing PT documents stay valid — the CLI reads both; new content is written in English.
-7. **Only when `pt` is kept:** the 4.1 PT `docs/RULES.md` and `docs/rules/*.md` still name the old skills. Rewrite those names in these files only — never in SPEC documents (`docs/active|future|archive|discard/`), whose journals are history. First the literal `executar-qa/review/bugfix` → `` `sdd-run-qa` / `sdd-review-feature` / `sdd-fix-bugs` ``; then each whole token (a leading `/` is kept; a token already preceded by `sdd-` is skipped), longest first:
-
-   | Old | New |
-   |---|---|
-   | `task-reviewer` | `sdd-task-reviewer` |
-   | `executar-bugfix` | `sdd-fix-bugs` |
-   | `executar-review` | `sdd-review-feature` |
-   | `cria-techspec` | `sdd-create-techspec` |
-   | `executar-task` | `sdd-run-task` |
-   | `criar-tasks` | `sdd-create-tasks` |
-   | `executar-qa` | `sdd-run-qa` |
-   | `task-review` | `sdd-review-task` |
-   | `cria-prd` | `sdd-create-prd` |
-
-   Show the diff in the plan. Afterwards, `grep` the same files for the old names: zero hits expected.
-8. Set `template_revision` to `4.2.0` in `docs/.spec-system.json`.
-9. Run `node scripts/specctl.mjs entrypoints` (the project block is preserved), then `index`, then `lint`.
-
-### V.2 — Apply (after confirmation)
-
-Apply V.1 in order. Parse-validate JSON before every write. Finish with the Standard report (mode `upgrade-4.2`), listing removed folders, the hook entries rewritten, whether `docs-gate.yml` was replaced, the chosen `lang`, the files where skill names were rewritten, any global-copy warnings and the `lint` result.
-
----
-
-## UPGRADE MODE v3 → v4
-
-**Detection:** `docs/RULES.md` exists AND `docs/.spec-system.json` does NOT.
-
-### U.1 — Survey and SHOW THE PLAN (mandatory, before any change)
-
-Inventory and list in ONE message: SPECs per folder (active/future/archive/discard, and which have `state.md`/`memory.md`); the 3 `.sh` scripts to remove (`generate-index.sh`, `lint-docs.sh`, `audit-docs.sh`); CUSTOM sections of `docs/RULES.md` (delta vs the canonical v3 template); CLAUDE.md to merge; hooks/CI/`/spec` to install; archive/discard SPECs without a digest (retroactive digest); active SPECs that will get a claim and the new fields (Size/Owner — propose values); R.14 fields found (`Depende de`/`Bloqueia`/`Ordem`) → proposed `programs/<slug>.md` manifests; existing `tasks/prd-*/` (see Environment detection). **Wait for explicit confirmation. Nothing is applied before.**
-
-### U.2 — v4 infrastructure (after confirmation)
-
-INIT Steps 2–7 (the analysis reuses the v3 CLAUDE.md; confirmation in ONE message; specctl + structure + manifest + hooks + docs-gate + `/spec` + `.gitignore` gets `.scratch/`). In the CLAUDE.md merge, the v3 imperative block is replaced by the generated one (top-position hard rule).
-
-### U.3 — Merge state + memory → journal (per SPEC)
-
-For EVERY `SPEC-*` folder with `state.md`/`memory.md` (in active/, future/, archive/, discard/):
-1. Create `journal.md` in the format of `docs/rules/formats.md` §3:
-   - **SNAPSHOT** ← `memory.md` (Where I am/Next step/etc. from the TL;DR; **when the TL;DRs conflict, memory.md wins over state.md**); `### Phases` ← phase table from state.md; Hypotheses/Key answers/Failed attempts/Files touched/Where I stopped ← matching memory.md sections.
-   - **LOG** ← chronological log from state.md, entries copied VERBATIM in original order (append-only preserved; normalize headings to `## YYYY-MM-DD HH:MM — [type] Title` only when the type is unambiguous; when in doubt, keep and annotate).
-2. Rename the originals IN THE SAME FOLDER: `state.md` → `state.md.v3.bak`, `memory.md` → `memory.md.v3.bak`. **NEVER delete** (R.5).
-3. Ambiguous/unreadable merge → minimal journal with `[note] v3→v4 migration: review *.v3.bak` and list it in the report.
-
-### U.4 — Split RULES
-
-Replace the v3 `docs/RULES.md` with the v4 core + `docs/rules/*` (templates). The project's CUSTOM content (rules/sections not in the canonical v3 template) → `docs/rules/local-overrides.md` with an origin note and date. Keep the original as `docs/RULES.md.v3.bak`.
-
-### U.5 — Remove the 3 .sh scripts
-
-Remove `scripts/generate-index.sh`, `scripts/lint-docs.sh`, `scripts/audit-docs.sh` (already confirmed in U.1 — harness code, not project content; replaced by specctl). Do NOT touch `.sh` scripts unrelated to the harness.
-
-### U.6 — Retroactive digest
-
-For each SPEC in archive/ and discard/ without `digest.md`: generate one from main+state+memory (≤ 2,000 bytes, `docs/rules/formats.md` §4), with the first line after the title marked **`[digest-auto: review]`**. List them all in the report for human review.
-
-### U.7 — Claims for active SPECs
-
-For each SPEC in `docs/active/`: create `docs/claims/SPEC-<id>.md` (`docs/rules/formats.md` §6; claim workflow in `docs/rules/team.md`) and write the new fields confirmed in U.1 into main.md (`**Size:**`, `**Owner:**`; `**Features:**` if missing). Confirmed R.14 fields become `docs/programs/<slug>.md` (`docs/rules/formats.md` §7, one line per node; `Blocks`/order are NEVER written — they are derived).
-
-### U.8 — Finish the upgrade
-
-1. `node scripts/specctl.mjs index` (regenerates INDEX + ARCHIVE-INDEX + PROGRAMS).
-2. Initial secret scan: `node scripts/specctl.mjs lint` covers docs/ — report R.15 findings.
-3. **N-1 compatibility window:** lint accepts SPECs still in v3 format (those with `state.md.v3.bak`) with a **warning**, not an error — say so, and set the goal of zero warnings.
-4. Standard report (migrated count / `[digest-auto]` / pending items + branch protection).
-
----
-
-## BROWNFIELD MODE
-
-For a project with substantial code and empty docs. Prerequisite: v4 installed (INIT or UPGRADE). Everything runs under a **formal SPEC** — the bootstrap is work like any other.
-
-1. **Open the SPEC:** on its own branch (R.2), `node scripts/specctl.mjs new bootstrap-docs --size M --owner @<user>` (L for a very large repo; `new` already activates and creates the claim). Phases in the SNAPSHOT: scan → split → generation → review.
-2. **Scan (read-only):** map directories, entrypoints, modules, routes, jobs, deps and the code's natural boundaries.
-3. **Confirmed split (R.13 in batch):** propose in ONE message **three alternative area splits** — **A** lean (~4–6 areas), **B** medium (~7–12), **C** granular (13+) — each with area name, one-line definition and main paths. The user picks/edits → write `docs/TAXONOMY.md` (the choice IS the R.13 confirmation of the areas).
-4. **Subagents — one per area, in parallel:** each reads ONLY its area's paths and writes `docs/features/<area>.md` in the format of `docs/rules/formats.md` §5, with the line `**Origin:** bootstrap — SPEC-<id> (YYYY-MM-DD HH:MM)`: Keywords, Main files, Summary, Current state (from the REAL code), Active architectural decisions (inferred from code, marked as inferred), evident Gotchas; "Specs for this feature" = —. Features have no size ceiling; keep them to what the code shows. Nothing invented.
-5. **ARCHITECTURE.md:** generate the cross-cutting region→feature map (the view no single feature has).
-6. **Close:** `specctl index` → `lint` → SPEC criteria (TAXONOMY confirmed; one feature per area; ARCHITECTURE generated; lint 0 errors) → `node scripts/specctl.mjs close <id> --dry`, then `node scripts/specctl.mjs close <id>` (generates the digest and archives; never call `archive` directly) → PR with docs-gate.
-
----
-
-## Environment detection — prd pipeline + ECC
-
-Run during INIT Step 1 and the plan step of both UPGRADE modes. The kit is self-contained: **never modify the other harness and never reference ECC in generated docs.**
-
-- **prd pipeline — VENDORED BY DEFAULT:** the kit ships the pipeline in `templates/skills/sdd-*` (8 skills + assets) and `templates/agents/sdd-task-reviewer.md`; init copies them into the PROJECT's `.claude/skills/` and `.claude/agents/` — self-contained repo, whole team on the same version. Global copies in `~/.claude/skills/`, when present, are an equivalent executor and a re-sync source — never a dependency (global × vendored divergence = warning in the report). Default `interop` with the vendored pipeline: `inline`. Alternatives on request: `external` (skills write to `tasks/prd-<slug>/`; `adopt-workspace` at close) · `none` (no pipeline; native templates from `docs/rules/formats-pipeline.md`). Details: `docs/rules/interop.md`.
-  - In UPGRADE with existing `tasks/prd-*/`: offer a `**Workspace:**` link in the matching SPECs or conversion into new SPECs.
-- **ECC** (`~/.claude/rules/ecc/`, ECC agents): only **report** coexistence. ECC rules belong to the user/machine; the kit neither depends on nor mentions them.
-
----
-
-## Standard report (all modes)
+### Parte mecânica
 
 ```
-[spec-system-init 4.2.0 · mode: <init|upgrade-4.2|upgrade-v3|brownfield> · NOW=YYYY-MM-DD HH:MM]
-
-Created:      <paths>
-Modified:     <paths — CLAUDE.md/AGENTS.md/settings.json/.gitignore merges>
-Preserved:    <*.v3.bak> · Removed: <the 3 .sh — v3 upgrade | old PT skill folders — 4.2 upgrade>
-Manifest:     sdd-4.0 · template_revision=<...> · lang=<pt|en> · policy=<...> · interop=<...> · team=<...> · commands={test,typecheck,lint,dev,e2e}
-Smoke:        node scripts/specctl.mjs lint → <N errors / N warnings> (init target: 0/0)
-Pending:      <[digest-auto: review] ×N · v3 SPECs in compat window ×N · R.15 findings · global skill copies · ...>
+node "${CLAUDE_SKILL_DIR}/scripts/migrar.mjs" . --ver
 ```
 
-**Next steps (always include):**
-1. **Branch protection on `main`** requiring the `docs-gate` workflow checks (lint --strict, audit --pr, audit --deps, main-gate, index-check) — without it R.2/R.7 have no teeth. GitHub → Settings → Branches → Require status checks.
-2. Review `docs/TAXONOMY.md` and `docs/CONSTITUTION.md` (stubs) and the project block in `CLAUDE.md`.
-3. First work item: `/spec <request>` (opens the checkpoint → plan mode → `specctl new`, which already activates the SPEC).
-4. v3 upgrade: review `[digest-auto: review]` and clear the compat-window warnings.
-5. Brownfield is available if there is code without documented features.
+`--ver` só mostra o plano. Ele recusa pasta com mudança não commitada e projeto com SPEC aberta na branch: feche cada uma com a versão antiga, ou acrescente `--guardar-abertas`, que as leva para `docs/future` com o contrato e o que já foi anotado. Mostre ao usuário o que sai, o que vira o quê e a lista "confira". Com o ok, rode sem `--ver`, numa branch própria.
 
----
+O que acontece: cada item de "Estado atual" vira uma regra com chave; decisões, armadilhas e alternativas rejeitadas mantêm nome e origem; constituição e fluxos vão para a área `projeto`; cada programa continua em `docs/programs/<nome>.md`, com o seu texto e a lista agora refeita pela ferramenta; o roadmap vira a ordem das demandas, e o que dizia além disso vai para `docs/guides`; o aviso (claim) de SPEC que está em outra branch continua em `docs/claims`; SPECs planejadas viram demandas guardadas, com ordem, dependências, anotações de pesquisa, o jeito como cada critério era conferido e o id antigo; o journal e as provas de cada uma vão para `docs/future/<nome>/` e voltam para a pasta da SPEC no `open`; os links para o que mudou de lugar são refeitos. Hook que chegava ao `specctl` antigo sai, mesmo passando por um script do projeto; o workflow `docs-gate.yml` só é trocado se for igual ao que a v4 instalava. O resto de cada área fica como estava. `archive`, `discard`, guias e evidências continuam no lugar e continuam sendo lidos.
 
-## Anti-patterns (for this skill)
+Depois:
 
-- **Overwriting** existing `docs/`, `CLAUDE.md`, `AGENTS.md`, `.claude/settings.json` or `docs-gate.yml` without confirmation
-- Applying ANY upgrade step without the plan listed and confirmed
-- Using training-data timestamps instead of the real clock (`specctl stamp` / `date`)
-- **Asking for info already in existing files** — always infer from `package.json`, `README.md`, `CLAUDE.md`, etc. first
-- Asking blank questions or spreading them over several messages — show everything pre-filled in ONE message
-- Committing the created files (leave it to the user)
-- Creating example SPECs or features — folders stay empty (exception: BROWNFIELD creates REAL features under a formal SPEC)
-- **Placing the generated imperative block anywhere but the START** of `CLAUDE.md`/`AGENTS.md`; in merge mode, **appending it at the end** breaks the hard rule (Step 7)
-- Running `entrypoints` over an existing CLAUDE.md/AGENTS.md before wrapping its content in project markers
-- Deleting v3 `state.md`/`memory.md`/`RULES.md` in the upgrade — rename to `*.v3.bak` (R.5)
-- Hand-editing `INDEX.md`/`ARCHIVE-INDEX.md`/`PROGRAMS.md` (generated by `specctl index`)
-- Merging hooks in a way that removes or changes non-specctl hooks
-- Modifying GLOBAL skills (`~/.claude/skills/`) or anything from ECC — the pipeline evolves in this skill's `templates/skills/` (canonical source) and reaches projects by vendoring/upgrade
-- Skipping the `index` + `lint` smoke test, or delivering an init with errors/warnings
+1. Trate cada ponto da lista "confira". No `CLAUDE.md`, tire o que descreve o processo antigo (pastas, `state.md`, scripts que saíram) e deixe o que é do projeto; o que valer para qualquer mudança cabe em `docs/features/projeto.md`, uma regra por linha.
+2. Acerte os scripts, testes e workflows que o plano listou: os que leem `docs/.spec-system.json` (as chaves mudaram de nome), os que chamam comando antigo do `specctl` e os que chamam um arquivo que saiu. Sem isso o CI e os scripts do projeto quebram. Rode os testes deles antes de commitar.
+3. Confira os comandos de teste, como no passo 2, e o `tempo_limite_min`, se a suíte passa de 20 minutos. Commite. A reescrita parte desse commit.
 
-## What changed
+### Reescrita
 
-- **4.2.0** — The CLI is bilingual: it reads PT and EN markers and writes in the manifest's `lang` (`pt` | `en`; absent = `pt`, output identical to 4.1), with messages in the same language; `init --lang pt|en`; EN flag aliases `--size`/`--reason`/`--quote`. Docs are English only. Pipeline skills renamed to `sdd-*`, agent to `sdd-task-reviewer`; `/spec` routes `close | status | pause | resume | import` (PT aliases kept). `templates/CLAUDE.md`/`AGENTS.md` removed: `specctl entrypoints` is their single source, and the generated `CLAUDE.md` imports `@docs/RULES.md`. New UPGRADE 4.1.x → 4.2.0 mode. Manifest schema stays `sdd-4.0`.
-- **4.1.2** — Bug fixes, format unchanged: `new` without `--future` activates; `activate` only activates `future/` drafts; `close`/`verify` skip `[accepted-incomplete]` criteria; `Write` cannot rewrite old LOG entries; temp-file guard only at the root and in `docs/`; unknown flags are errors; `reopen` resets completion fields, drops the digest and requires a new `[completion]`. Hooks use `$CLAUDE_PROJECT_DIR`, and SessionStart covers `clear`. Pipeline skills write to the journal only via `specctl log`.
-- **4.1.0** — One writer per gated region: the tool. Transactional `close` (`--dry` lists pending items); `log` and `check` do the bookkeeping; digest generated automatically at close/discard (≤ 2,000 B); features and INDEX have no ceiling. Size S-lite (criteria closed by `check`), `escalate`/`deescalate`. New guards gated at `template_revision ≥ 4.1.0`. `formats.md` split into core + `formats-pipeline.md`. `"team": "solo"|"multi"` in the manifest.
-- **4.0** (from v3) — `state.md` + `memory.md` merged into `journal.md`; the 3 `.sh` scripts replaced by `scripts/specctl.mjs` (single file, zero deps); hooks deliver context; `docs/claims/` and `docs/programs/`; size S/M/L; RULES.md core ≤ 5 KB + `docs/rules/`; generated entrypoints and indexes; `specctl next`; R.15 secrets, R.16 budgets, R.17 `Spec:` commit trailer; interop with the prd pipeline.
+Diga ao usuário quantas áreas são e que isso gasta tokens de verdade (um subagente por lote, mais a conferência). Com o ok:
 
-## Templates location
+```
+node "${CLAUDE_SKILL_DIR}/scripts/reescrever.mjs" preparar . --lotes 4
+```
 
-Next to this SKILL.md: `templates/RULES.md`, `templates/rules/*` (10 files: formats, formats-pipeline, lifecycle, context, retrieval, verification, programs, team, interop, ci), `templates/TAXONOMY.md`, `templates/ARCHITECTURE.md`, `templates/CONSTITUTION.md` (reference copies; `init` writes the TAXONOMY/CONSTITUTION stubs), `templates/commands/spec.md`, `templates/skills/*` (vendored prd pipeline: sdd-create-prd, sdd-create-techspec, sdd-create-tasks, sdd-run-task, sdd-review-task, sdd-review-feature, sdd-run-qa, sdd-fix-bugs — with assets), `templates/agents/sdd-task-reviewer.md`, `templates/hooks-settings.json`, `templates/ci/docs-gate.yml`, `templates/scripts/specctl.mjs`.
+Um lote dá conta de umas 4 ou 5 áreas. Tudo acontece em `.reescrita/`, fora do git, e cada comando termina no próximo passo:
+
+1. **Escrever.** Um subagente por lote, todos na mesma mensagem, cada um só com este pedido: "Leia `.reescrita/lote-<n>.md` e faça o que ele pede." `situacao` mostra quanto falta.
+2. **`conferir`** acha regra sem origem, prova que não existe e trecho do texto antigo sem destino. Devolva cada erro a quem escreveu a área.
+3. **`repetidas`** lista a mesma regra em duas áreas. Um subagente resolve.
+4. **`suspeitas --revisores 3`** separa as regras que costumam calar uma exceção; três subagentes que não escreveram as conferem contra o código e corrigem.
+5. **`amostra --revisores 2`** sorteia regras e mede quantas o código confirma. Mais de uma errada em vinte? Volte ao passo 4 com as áreas em que elas estão.
+6. **`montar --ver`** e depois **`montar`**: grava as áreas, cita cada regra no teste que a prova e leva o texto antigo para o arquivo da SPEC de origem ou para `docs/guides/areas`, com os links refeitos (o que não tem mais destino vira texto) e uma linha na área que leva até ele. Nada se perde.
+
+Rode a suíte do que foi tocado (fora de `docs/`, só entram comentários), mostre ao usuário o que os subagentes anotaram em `.reescrita/achados/` e só então commite, com a linha `Spec: livre, reescrita da memória` (os testes mudaram e nenhuma SPEC fechou), e apague `.reescrita/`. Confirme cada achado no código antes de apresentá-lo como defeito.
+
+### SPEC que estava no meio do desenvolvimento
+
+`--guardar-abertas` a deixa em `docs/future` com o id que tinha. Para continuar o trabalho, e não só lembrar dele:
+
+1. Numa branch própria, a partir da principal já migrada: `node scripts/specctl.mjs open <nome em docs/future> --size G --areas a,b`. Ela volta com o id antigo (se ele já está em uso, ganha outro, e o antigo fica no cabeçalho), e a demanda guardada sai de `docs/future` nessa branch. Commite.
+2. Traga o código que já existia: `git cherry-pick`, ou o merge da branch antiga seguido de `migrar.mjs . --restos`.
+3. Um subagente escreve o registro, com este pedido: "Leia `${CLAUDE_SKILL_DIR}/templates/reescrita/CONTINUAR.md` e faça o que ele pede para a SPEC <id>; os arquivos antigos estão em <commit>:<pasta>." Contrato com os critérios antigos, provas por revisão, decisões e próximo passo, sem avançar o desenvolvimento.
+4. Na branch, `node scripts/specctl.mjs announce` monta o aviso que vai para a principal, `docs/claims/<SPEC>.md`: é o registro de que ela está em desenvolvimento, e onde. Publique com o ok do usuário. A demanda em `docs/future` da principal, se precisar ficar, guarda só a ordem, as dependências, o id antigo e um link para o aviso.
+
+### Branch antiga que chega depois
+
+A migração já está na principal e alguém traz uma branch feita na versão antiga:
+
+1. A partir da principal, crie uma branch e faça o merge da antiga. Conflito em arquivo do processo antigo que a v5 removeu: aceite o da branch, o próximo passo o converte. Conflito na SPEC em andamento: em `docs/active`, vale o da branch; em `docs/future`, o da principal.
+2. `migrar.mjs . --restos` converte as SPECs e as áreas que voltaram no formato antigo, com o journal e as provas. Ele recusa documento com marca de conflito. Commite, e abra a SPEC com `open <nome>` para continuar.
+3. Se ele disser que uma área voltou: `reescrever.mjs preparar . --ramo <branch antiga>` separa só o que a branch mudou, e o caminho é o mesmo da reescrita.
+
+## 4. Memória inicial de um projeto que já tem código
+
+Sem isso a v5 funciona, mas começa sem saber de nada. Combine com o usuário e faça numa branch própria.
+
+1. **Recorte.** Olhe pastas, rotas, tabelas e testes, e proponha as áreas numa mensagem só: nome curto, uma frase e as pastas de cada uma. De 4 a 12 áreas servem à maioria dos projetos. Espere o ok.
+2. **Leitura em paralelo.** Um subagente por área, todos na mesma mensagem, cada um dono de `docs/features/<area>.md`. Passe o formato abaixo e este pedido: "Leia o código e os testes destas pastas e registre o que o sistema faz hoje. Regra é comportamento que alguém poderia quebrar sem perceber, numa frase, com números e limites. De 5 a 20 regras, só o que o código confirma; o que parecer defeito, conte na resposta em vez de registrar como regra. Não escreva o que se vê batendo o olho no código. Na resposta, conte também por onde esta parte fala com o resto do projeto: chamada, fila, evento, tabela dividida ou serviço de fora, com arquivo e linha."
+3. **Projeto inteiro.** Escreva você mesmo a área `projeto`. Ela entra em toda leitura, então cada linha precisa valer o espaço:
+   - em `Regras vigentes`, 3 a 8 regras que valem em qualquer mudança (dinheiro em centavos, sem dependência nova, toda migração reversível);
+   - em `Decisões arquiteturais ativas`, até 8 fluxos que cruzam áreas, os que mais quebram quando alguém mexe numa ponta só. Uma linha cada, com chave `fluxo-<nome>` e todas as áreas por onde passa: `- **fluxo-compra** — carrinho → pedidos → estoque → pagamento. O pagamento confirma por webhook; até lá o pedido fica pendente e o estoque, reservado.` Monte com o que os subagentes contaram e confirme cada passagem no código; README e comentário envelhecem. Passagem com defeito vai para o usuário, no item 5. Nada cruza áreas? Não invente.
+4. `node scripts/specctl.mjs lint --fix` gera o índice e aponta o que ficou fora do formato.
+5. Mostre ao usuário o que os subagentes acharam estranho. Costuma ser a parte mais valiosa.
+
+Projeto que já tem áreas e nenhum `fluxo-` em `projeto` (instalação antiga da v5, ou migração sem `ARCHITECTURE.md`): ofereça registrar só os fluxos.
+
+```
+# Feature: pedidos
+
+**Keywords:** pedido, compra, carrinho
+**Arquivos principais:** src/orders.js, src/cart/**
+**Resumo:** Ciclo do pedido, da criação à entrega.
+
+## Regras vigentes
+
+- **prazo-devolucao** — Devolução aceita até 30 dias depois da entrega; o 30º dia vale inteiro.
+
+## Decisões arquiteturais ativas
+
+- **preco-congelado** — O pedido guarda o preço da hora da compra. Trade-off: fica maior, mas não muda com o catálogo.
+
+## Gotchas
+
+- **frete-em-dia-util** — A previsão conta dia útil; o prazo de devolução, dia corrido.
+
+## Alternativas consideradas e rejeitadas
+
+- **recalcular-no-reembolso** — O cupom pode ter vencido, e o valor não bateria com o cobrado.
+```
+
+## 5. Ajustes que valem uma conversa
+
+Ficam em `docs/.spec-system.json`. Diga ao usuário quais você mudou e por quê.
+
+| Chave | Padrão | Para que serve |
+|---|---|---|
+| `areas_sensiveis` | vazio | áreas em que toda SPEC de porte M passa por revisão independente. Sugira as que mexem com dinheiro, permissão ou dado pessoal |
+| `aprovacao` | `autonoma` | `usuario` faz a ferramenta esperar o ok dele no contrato, nos portes M e G |
+| `commit` | `automatico` | `manual` deixa o commit do fechamento com o usuário |
+| `commit_rodape` | vazio | linhas fixas no fim de cada commit |
+| `ramos_protegidos` | main, master, develop | onde uma SPEC nunca é aberta nem fechada direto |
+| `desafio` | 40 s, 80 quebras | quebra o código de propósito para medir os testes. `{"segundos": 0}` desliga |
+| `tempo_limite_min` | 20 | corta um comando de teste travado |
+
+## 6. Entrega
+
+Conte ao usuário, em poucas linhas: o que foi instalado, os comandos de teste com o tempo de cada um, quantas áreas e regras existem, o que ele precisa decidir. Ofereça o commit (mensagem com a linha `Spec: livre, instalação do SDD v5`). Se o projeto usa GitHub, sugira exigir o check `docs-gate` na branch principal: é ele que barra SPEC aberta, código sem SPEC, regra que não chegou à área, índice velho e dependência que não existe.
+
+Para começar: `/spec <demanda>` faz o ciclo inteiro. Para ir etapa por etapa, com você no controle entre elas: `/spec-open`, `/spec-plan`, `/spec-build`, `/spec-test`, `/spec-close`. Os hooks passam a valer na próxima sessão. Projeto que tinha a v5 com os comandos em português: `abrir`, `fechar`, `--porte` e os outros continuam funcionando no `specctl`, e os `/spec-abrir`, `/spec-fechar` que já estavam lá viraram atalhos para os novos; quem não os quiser mais pode apagar essas pastas.
